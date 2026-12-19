@@ -151,48 +151,30 @@ encode, so it is no warm pipeline.
 
 ## Kernels no guest has asked for yet
 
-After the kept creates, the replay thread goes on to the libraries they name, which are the
-libraries the guests loaded on this phone (`GraphicsControl::precompile_kernels`). For each one
-it makes the library again from its kept bytes, lists the kernels that declare no function
-constants (`Library::plain_kernel_names`), and makes each that no kept create made, through the
-same `prepare_pipeline` and `compile_refusing` steps.
+After the kept creates, `GraphicsControl::precompile_kernels` makes every kernel that declares
+no function constants (`Library::plain_kernel_names`) of the libraries those creates name, and
+that no kept create made. Each create (`decode::kernel_create`) is the kernel's name plus the
+flags of a kept create from the same library. A guest create that sets nothing more keys the
+same lowering and reads it from the store. One with stage inputs, linked functions or a
+threadgroup limit misses and lowers as before. Only the translation is saved: Android defers
+the compute `VkPipeline` to the first dispatch. Render pipelines can't be done this way.
 
-A kernel that declares no constants is the one case whose create can be known before a guest
-sends it. Its lowering's key (`FunctionCompileKey`) holds the function, the device profile and
-the lowering inputs, and a compute create of such a kernel adds nothing beyond its name and its
-flags. The replay builds that create (`decode::kernel_create`) with the flags of a kept create
-of another kernel of the same library, so the lowering kept in the store is the one the guest's
-create later reads. Render pipelines can't be made this way: their stages' inputs depend on the
-whole descriptor (attachments, vertex layout, the other stage's interface), which only the
-guest knows.
+- Throttled like the replay: stop and busy-pool checks before each batch and each kernel,
+  batches of 32. Its contents stay out of the runtime's 1,024-entry kernel map.
+- Crash safety: each kernel's `precompile::kernel_hash` goes in `current` while it's made, so
+  a crash quarantines it. A crashing kept compute create quarantines its kernel's hash too.
+- Log at the end: `precompile: kernels of L libraries in S s: T tried, M made, R refused`.
+  Refusals (mostly tile functions) add to the degradation counts.
 
-The pass works like the replay: one thread at nice 10, waiting while the compile pool is busy,
-batches of 32 with the context dropped after each, and the library made again for the next
-batch. It stops on `stop`. On Android the compute `VkPipeline` is deferred to the first dispatch,
-so what the pass saves is the translation, which on the measured phone is most of a kernel's
-first-use cost. A pass over a wiped cache logs one line:
+**Hits.** Lowerings made inside `metal2vulkan_runtime::precompiling` are recorded in
+`precompiled` in the store directory. A guest's first read of one counts once, ever, and logs
+at most every 10 s:
 
 ```
-precompile: kernels of 21 libraries in 48.3 s: 1830 tried, 1790 made, 40 refused
+metal2vulkan: precompiled kernels: N first uses found ready, X ms of translation saved, M not used yet
 ```
 
-(The numbers are an example.) Refused kernels are mostly tile functions, which a library lists
-with its kernels. Each refusal is counted among the degradation counts, as a refused replay
-entry is.
-
-**Counting what it saved.** Each lowering the pass makes is noted, with the translator's time,
-in `precompiled` in the store's directory (`metal2vulkan_runtime::precompiling`). The first time
-a guest's create reads one of them, the runtime counts a first use, adds its translation time to
-the time saved, and marks it used in the same file, so a later process doesn't count it again.
-The totals reach `gpu-host.log` at the first use and then at most every 10 s:
-
-```
-metal2vulkan: precompiled kernels: 112 first uses found ready, 1840.5 ms of translation saved, 1678 not used yet
-```
-
-Those are milliseconds of translation the guest's create didn't have to wait for, in normal
-use, with no measuring round. The file goes with the store when it is wiped, and stops growing
-at 4 MiB.
+The file goes with the store when it's wiped and stays under 4 MiB.
 
 ## What replay cannot cover
 

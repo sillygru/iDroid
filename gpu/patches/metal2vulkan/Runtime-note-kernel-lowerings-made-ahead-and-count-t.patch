@@ -26,9 +26,10 @@ Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/cache.rs      |   3 +
  crates/metal2vulkan-runtime/src/lib.rs        |   2 +
- crates/metal2vulkan-runtime/src/pipeline.rs   |   9 +
- .../metal2vulkan-runtime/src/precompiled.rs   | 223 ++++++++++++++++++
- 4 files changed, 237 insertions(+)
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  18 +-
+ .../metal2vulkan-runtime/src/precompiled.rs   | 259 ++++++++++++++++++
+ crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
+ 5 files changed, 282 insertions(+), 1 deletion(-)
  create mode 100644 crates/metal2vulkan-runtime/src/precompiled.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
@@ -73,7 +74,7 @@ index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc
  pub use positions::SamplePosition;
  pub use queue::CommandQueue;
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 13239a96132576cfa54564882b834f1997646b78..80b9bf5474f44dc8cbb652c81365553cb63d9428 100644
+index 13239a96132576cfa54564882b834f1997646b78..477192d8612aebf39192922087273311b956d9a5 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -59,6 +59,7 @@
@@ -84,7 +85,23 @@ index 13239a96132576cfa54564882b834f1997646b78..80b9bf5474f44dc8cbb652c81365553c
  use crate::counters::{FirstUse, Gauge, Metric, TranslatorCall, VariantMake, VariantStart};
  use crate::device::{lock, Core};
  use crate::encoder::{
-@@ -1654,6 +1655,9 @@ fn kept(
+@@ -1263,7 +1264,14 @@ impl crate::Device {
+                     descriptor,
+                     (&Aliases::default(), 0, Chroma::default()),
+                 )?);
+-                core.kernels.keep(key.clone(), compiled, &core.counters)
++                // A content made ahead stays out of the map: it would push out what guests use,
++                // and a guest's later state of it then reads its lowering from the cache
++                // directory, where its first use is counted (`crate::precompiled`).
++                if precompiled::is_precompiling() {
++                    compiled
++                } else {
++                    core.kernels.keep(key.clone(), compiled, &core.counters)
++                }
+             }
+         };
+         let numbered = number(core, &compiled.whole.interface, sampler_ids)?;
+@@ -1654,6 +1662,9 @@ fn kept(
      let kept = loaded(core, key.digest());
      if kept.is_some() {
          core.counters.count(Metric::TranslationsLoaded);
@@ -94,7 +111,7 @@ index 13239a96132576cfa54564882b834f1997646b78..80b9bf5474f44dc8cbb652c81365553c
      }
      kept
  }
-@@ -1800,12 +1804,17 @@ pub(crate) fn lower(
+@@ -1800,12 +1811,17 @@ pub(crate) fn lower(
      let translator = &core.translator;
      let key = translator.function_compile_key(function, inputs);
      core.counters.count(Metric::Translations);
@@ -114,10 +131,10 @@ index 13239a96132576cfa54564882b834f1997646b78..80b9bf5474f44dc8cbb652c81365553c
  
 diff --git a/crates/metal2vulkan-runtime/src/precompiled.rs b/crates/metal2vulkan-runtime/src/precompiled.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df818fb0ce26
+index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e327c46036
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/precompiled.rs
-@@ -0,0 +1,223 @@
+@@ -0,0 +1,259 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Kernels lowered ahead of their first use, and that use.
 +//!
@@ -130,8 +147,9 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +//!
 +//! The file is lines of text, appended to and never rewritten: `p <key> <nanoseconds>` for a
 +//! lowering made ahead, `u <key>` for its first use, the key the lowering's `FunctionCompileKey`
-+//! digest in hex. It goes with the cache directory, as the lowerings it names do, and stops
-+//! growing past [`FILE_BOUND`].
++//! digest in hex. It goes with the cache directory, as the lowerings it names do. It never grows
++//! past [`FILE_BOUND`]: a lowering made ahead is noted only where the file has room for its line
++//! and for the `u` line of every lowering not used yet, its own included.
 +
 +use std::cell::Cell;
 +use std::collections::HashMap;
@@ -150,6 +168,9 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +
 +/// The bytes past which the file takes no more lowerings made ahead.
 +const FILE_BOUND: u64 = 4 << 20;
++
++/// The bytes of a `u` line: `u`, a space, 64 hex digits and the line's end.
++const USED_LINE: u64 = 67;
 +
 +/// The least time between two logs of the totals.
 +const LOG_EVERY_NANOS: u64 = 10_000_000_000;
@@ -181,6 +202,8 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +pub(crate) struct Precompiled {
 +    /// The file, where the device has a cache directory.
 +    path: Option<PathBuf>,
++    /// The bytes it holds at most: [`FILE_BOUND`], less in a test.
++    bound: u64,
 +    /// The lowerings made ahead and not yet used, with the translator's nanoseconds, read from
 +    /// the file at the first look.
 +    unused: OnceLock<Mutex<HashMap<Hash256, u64>>>,
@@ -197,6 +220,7 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +    pub(crate) fn new(dir: Option<&Path>) -> Precompiled {
 +        Precompiled {
 +            path: dir.map(|dir| dir.join(FILE)),
++            bound: FILE_BOUND,
 +            unused: OnceLock::new(),
 +            hits: AtomicU64::new(0),
 +            saved: AtomicU64::new(0),
@@ -220,10 +244,16 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +            return;
 +        };
 +        let mut unused = lock(self.unused());
-+        if std::fs::metadata(path).is_ok_and(|m| m.len() >= FILE_BOUND) {
++        if unused.contains_key(&key) {
 +            return;
 +        }
-+        if append(path, &format!("p {} {nanos}\n", hex(&key))) {
++        let line = format!("p {} {nanos}\n", hex(&key));
++        let held = std::fs::metadata(path).map_or(0, |m| m.len());
++        let owed = USED_LINE * (unused.len() as u64 + 1);
++        if held + line.len() as u64 + owed > self.bound {
++            return;
++        }
++        if append(path, &line) {
 +            unused.insert(key, nanos);
 +        }
 +    }
@@ -329,6 +359,29 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +    }
 +
 +    #[test]
++    fn the_file_stays_under_its_bound_once_every_lowering_is_used() {
++        let dir = std::env::temp_dir().join(format!("m2v-precompiled-bound-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let mut first = Precompiled::new(Some(&dir));
++        first.bound = 2_000;
++        let keys: Vec<[u8; 32]> = (0..64u8).map(|i| [i; 32]).collect();
++        for key in &keys {
++            first.made(key, 1_000_000);
++        }
++        let noted = lock(first.unused()).len();
++        assert!(noted > 0 && noted < keys.len());
++        for key in &keys {
++            first.read(key);
++        }
++        let held = std::fs::metadata(dir.join(FILE)).unwrap().len();
++        assert!(held <= 2_000, "{held} bytes");
++        let later = Precompiled::new(Some(&dir));
++        assert!(lock(later.unused()).is_empty());
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
 +    fn an_unused_lowering_is_counted_by_a_later_process() {
 +        let dir = std::env::temp_dir().join(format!("m2v-precompiled-later-{}", std::process::id()));
 +        let _ = std::fs::remove_dir_all(&dir);
@@ -341,3 +394,15 @@ index 0000000000000000000000000000000000000000..36680bdbda56fb0f013ebcb9d3b6df81
 +        let _ = std::fs::remove_dir_all(&dir);
 +    }
 +}
+diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
+index 8dd6f7428c02a921a879e8b5463b91cc02de0f11..d5327bfafe5f81867a974a7ff66799a6e86fc903 100644
+--- a/crates/metal2vulkan/tests/api_signatures.tsv
++++ b/crates/metal2vulkan/tests/api_signatures.tsv
+@@ -3159,6 +3159,7 @@ fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r:
+ fn	metal2vulkan-air::specialize_linked	pub fn specialize_linked(d: Decoded, r: &SpecRequest, linked: &[LinkedModule], m: &mut Meter) -> Result<Entry, Error>
+ fn	metal2vulkan-runtime::floor::enable_set	pub fn enable_set() -> EnableSet
+ fn	metal2vulkan-runtime::host_time	pub fn host_time() -> u64
++fn	metal2vulkan-runtime::precompiling	pub fn precompiling<T>(call: impl FnOnce() -> T) -> T
+ fn	metal2vulkan-runtime::serve_stage	pub fn serve_stage(instance: &Instance, mut options: DeviceOptions, mut from_parent: impl Read, mut to_parent: impl Write) -> io::Result<()>
+ fn	metal2vulkan::ash_interop::sampler_create_info	pub fn sampler_create_info<'a>(desc: &vk::SamplerDesc, reduction: &'a mut ash::vk::SamplerReductionModeCreateInfo<'static>, border: &'a mut ash::vk::SamplerBorderColorComponentMappingCreateInfoEXT<'static>) -> ash::vk::SamplerCreateInfo<'a>
+ fn	metal2vulkan::bind::alpha_test_code	pub fn alpha_test_code(reference: f32) -> u32
