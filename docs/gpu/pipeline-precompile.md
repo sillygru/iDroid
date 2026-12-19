@@ -149,6 +149,51 @@ encode, so it is no warm pipeline.
   protocol, as a patch under `gpu/patches/reims-vgpu/`.
 - **Tests use the project's own bytes.** The unit tests build entries from made-up bytes.
 
+## Kernels no guest has asked for yet
+
+After the kept creates, the replay thread goes on to the libraries they name, which are the
+libraries the guests loaded on this phone (`GraphicsControl::precompile_kernels`). For each one
+it makes the library again from its kept bytes, lists the kernels that declare no function
+constants (`Library::plain_kernel_names`), and makes each that no kept create made, through the
+same `prepare_pipeline` and `compile_refusing` steps.
+
+A kernel that declares no constants is the one case whose create can be known before a guest
+sends it. Its lowering's key (`FunctionCompileKey`) holds the function, the device profile and
+the lowering inputs, and a compute create of such a kernel adds nothing beyond its name and its
+flags. The replay builds that create (`decode::kernel_create`) with the flags of a kept create
+of another kernel of the same library, so the lowering kept in the store is the one the guest's
+create later reads. Render pipelines can't be made this way: their stages' inputs depend on the
+whole descriptor (attachments, vertex layout, the other stage's interface), which only the
+guest knows.
+
+The pass works like the replay: one thread at nice 10, waiting while the compile pool is busy,
+batches of 32 with the context dropped after each, and the library made again for the next
+batch. It stops on `stop`. On Android the compute `VkPipeline` is deferred to the first dispatch,
+so what the pass saves is the translation, which on the measured phone is most of a kernel's
+first-use cost. A pass over a wiped cache logs one line:
+
+```
+precompile: kernels of 21 libraries in 48.3 s: 1830 tried, 1790 made, 40 refused
+```
+
+(The numbers are an example.) Refused kernels are mostly tile functions, which a library lists
+with its kernels. Each refusal is counted among the degradation counts, as a refused replay
+entry is.
+
+**Counting what it saved.** Each lowering the pass makes is noted, with the translator's time,
+in `precompiled` in the store's directory (`metal2vulkan_runtime::precompiling`). The first time
+a guest's create reads one of them, the runtime counts a first use, adds its translation time to
+the time saved, and marks it used in the same file, so a later process doesn't count it again.
+The totals reach `gpu-host.log` at the first use and then at most every 10 s:
+
+```
+metal2vulkan: precompiled kernels: 112 first uses found ready, 1840.5 ms of translation saved, 1678 not used yet
+```
+
+Those are milliseconds of translation the guest's create didn't have to wait for, in normal
+use, with no measuring round. The file goes with the store when it is wiped, and stops growing
+at 4 MiB.
+
 ## What replay cannot cover
 
 - creates the guest has never made on this phone;
@@ -217,6 +262,8 @@ arm C and its baseline once, then note across the next few updates whether
 | app | `GpuCacheKey` hashes only GPU libraries. |
 | `gpu/patches/reims-vgpu` | `Pipeline-creates-are-kept-and-made-again-ahead-of-th.patch`: `graphics/precompile.rs`, the hooks in `start_pipeline` and `make`, the replay in `GraphicsControl::precompile`, `CompilePool::busy`, `decode::precompile_form` / `precompile_message`, `MadeLibrary::key`, `os::lower_this_thread`. |
 | app | `REIMS_VGPU_PRECOMPILE` in `Gpu.launch` and `force` after a wipe (`ShaderPrecompile`). |
+| `gpu/patches/reims-vgpu` | `Kernels-without-function-constants-are-made-ahead-of.patch`: `GraphicsControl::precompile_kernels`, `decode::kernel_create` / `kept_kernel`, `MadeLibrary::plain_kernels`, `Library::plain_kernel_names`. |
+| `gpu/patches/metal2vulkan` | `Runtime-note-kernel-lowerings-made-ahead-and-count-t.patch`: `precompiled.rs` (`precompiling`, the `precompiled` file), its hooks in `kept` and `lower`. |
 
 Possible follow-ups, if measurements call for them: a first-open script (`gpu/perf/first-open.sh`)
 for the arms above, more replay threads while the guest is idle, and recording the attachment
