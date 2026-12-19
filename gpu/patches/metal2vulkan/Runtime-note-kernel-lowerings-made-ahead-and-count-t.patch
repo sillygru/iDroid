@@ -26,10 +26,10 @@ Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/cache.rs      |   3 +
  crates/metal2vulkan-runtime/src/lib.rs        |   2 +
- crates/metal2vulkan-runtime/src/pipeline.rs   |  18 +-
- .../metal2vulkan-runtime/src/precompiled.rs   | 259 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  22 +-
+ .../metal2vulkan-runtime/src/precompiled.rs   | 337 ++++++++++++++++++
  crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
- 5 files changed, 282 insertions(+), 1 deletion(-)
+ 5 files changed, 364 insertions(+), 1 deletion(-)
  create mode 100644 crates/metal2vulkan-runtime/src/precompiled.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
@@ -74,7 +74,7 @@ index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc
  pub use positions::SamplePosition;
  pub use queue::CommandQueue;
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 13239a96132576cfa54564882b834f1997646b78..477192d8612aebf39192922087273311b956d9a5 100644
+index 13239a96132576cfa54564882b834f1997646b78..4bee56756efe30165bab54b7aeca88384420123b 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -59,6 +59,7 @@
@@ -111,7 +111,7 @@ index 13239a96132576cfa54564882b834f1997646b78..477192d8612aebf39192922087273311
      }
      kept
  }
-@@ -1800,12 +1811,17 @@ pub(crate) fn lower(
+@@ -1800,12 +1811,21 @@ pub(crate) fn lower(
      let translator = &core.translator;
      let key = translator.function_compile_key(function, inputs);
      core.counters.count(Metric::Translations);
@@ -125,16 +125,20 @@ index 13239a96132576cfa54564882b834f1997646b78..477192d8612aebf39192922087273311
      cache::keep_translation(core, key.digest(), lowered.to_bytes());
 +    if precompiled::is_precompiling() {
 +        core.caches.precompiled.made(key.digest(), nanos);
++    } else {
++        // A lowering made ahead whose write had not reached the cache directory, or was dropped:
++        // the guest waited for it after all, and its own write must not be counted later.
++        core.caches.precompiled.retire(key.digest());
 +    }
      Ok(lowered)
  }
  
 diff --git a/crates/metal2vulkan-runtime/src/precompiled.rs b/crates/metal2vulkan-runtime/src/precompiled.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e327c46036
+index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd7637f0c9
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/precompiled.rs
-@@ -0,0 +1,259 @@
+@@ -0,0 +1,337 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Kernels lowered ahead of their first use, and that use.
 +//!
@@ -264,10 +268,9 @@ index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e3
 +        let (Some(path), Ok(key)) = (&self.path, Hash256::try_from(key)) else {
 +            return;
 +        };
-+        let Some(nanos) = lock(self.unused()).remove(&key) else {
++        let Some(nanos) = self.take(path, key) else {
 +            return;
 +        };
-+        append(path, &format!("u {}\n", hex(&key)));
 +        let hits = self.hits.fetch_add(1, Ordering::Relaxed) + 1;
 +        let saved = self.saved.fetch_add(nanos, Ordering::Relaxed) + nanos;
 +        let now = host_time().max(1);
@@ -285,6 +288,27 @@ index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e3
 +                saved as f64 / 1e6
 +            );
 +        }
++    }
++}
++
++impl Precompiled {
++    /// Notes the lowering of digest `key`, lowered again by a guest outside [`precompiling`], as
++    /// used without counting it: what was made ahead saved that guest nothing.
++    pub(crate) fn retire(&self, key: &[u8]) {
++        if let (Some(path), Ok(key)) = (&self.path, Hash256::try_from(key)) {
++            self.take(path, key);
++        }
++    }
++
++    /// Takes the lowering of digest `key` from those not used and appends its `u` line: its
++    /// nanoseconds, where it was made ahead and not used. The lock is held through the append,
++    /// so [`Precompiled::made`] never admits a line into room this one still needs.
++    fn take(&self, path: &Path, key: Hash256) -> Option<u64> {
++        let mut unused = lock(self.unused());
++        let nanos = unused.remove(&key)?;
++        append(path, &format!("u {}\n", hex(&key)));
++        drop(unused);
++        Some(nanos)
 +    }
 +}
 +
@@ -318,7 +342,9 @@ index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e3
 +}
 +
 +fn lock<T>(mutex: &Mutex<T>) -> std::sync::MutexGuard<'_, T> {
-+    mutex.lock().unwrap_or_else(std::sync::PoisonError::into_inner)
++    mutex
++        .lock()
++        .unwrap_or_else(std::sync::PoisonError::into_inner)
 +}
 +
 +fn hex(bytes: &[u8]) -> String {
@@ -360,7 +386,8 @@ index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e3
 +
 +    #[test]
 +    fn the_file_stays_under_its_bound_once_every_lowering_is_used() {
-+        let dir = std::env::temp_dir().join(format!("m2v-precompiled-bound-{}", std::process::id()));
++        let dir =
++            std::env::temp_dir().join(format!("m2v-precompiled-bound-{}", std::process::id()));
 +        let _ = std::fs::remove_dir_all(&dir);
 +        std::fs::create_dir_all(&dir).unwrap();
 +        let mut first = Precompiled::new(Some(&dir));
@@ -382,8 +409,63 @@ index 0000000000000000000000000000000000000000..c3ad69c7213b62fc3bca6daa8104e2e3
 +    }
 +
 +    #[test]
++    fn a_lowering_the_guest_made_again_is_not_counted() {
++        let dir =
++            std::env::temp_dir().join(format!("m2v-precompiled-retire-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let key = [5u8; 32];
++        let first = Precompiled::new(Some(&dir));
++        first.made(&key, 4_000_000);
++        // The write of the lowering stalled or was dropped: the guest lowers it itself.
++        first.retire(&key);
++        first.read(&key);
++        assert_eq!(first.hits.load(Ordering::Relaxed), 0);
++        // The guest's own lowering, now in the cache directory, is read by a later process.
++        let later = Precompiled::new(Some(&dir));
++        assert!(lock(later.unused()).is_empty());
++        later.read(&key);
++        assert_eq!(later.hits.load(Ordering::Relaxed), 0);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
++    fn the_file_stays_under_its_bound_with_makes_and_first_uses_interleaved() {
++        let dir = std::env::temp_dir().join(format!("m2v-precompiled-race-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let mut shared = Precompiled::new(Some(&dir));
++        shared.bound = 4_000;
++        let keys: Vec<[u8; 32]> = (0..=255u8).map(|i| [i; 32]).collect();
++        std::thread::scope(|scope| {
++            let shared = &shared;
++            for half in keys.chunks(keys.len() / 4) {
++                scope.spawn(move || {
++                    for key in half {
++                        shared.made(key, 1_000);
++                        shared.read(key);
++                    }
++                });
++                scope.spawn(move || {
++                    for key in half.iter().rev() {
++                        shared.read(key);
++                        shared.made(key, 1_000);
++                    }
++                });
++            }
++        });
++        for key in &keys {
++            shared.read(key);
++        }
++        let held = std::fs::metadata(dir.join(FILE)).unwrap().len();
++        assert!(held <= 4_000, "{held} bytes");
++        let _ = std::fs::remove_dir_all(&dir);
++    }
++
++    #[test]
 +    fn an_unused_lowering_is_counted_by_a_later_process() {
-+        let dir = std::env::temp_dir().join(format!("m2v-precompiled-later-{}", std::process::id()));
++        let dir =
++            std::env::temp_dir().join(format!("m2v-precompiled-later-{}", std::process::id()));
 +        let _ = std::fs::remove_dir_all(&dir);
 +        std::fs::create_dir_all(&dir).unwrap();
 +        let key = [9u8; 32];

@@ -174,7 +174,9 @@ at most every 10 s:
 metal2vulkan: precompiled kernels: N first uses found ready, X ms of translation saved, M not used yet
 ```
 
-The file goes with the store when it's wiped and stays under 4 MiB.
+If a guest has to lower a recorded kernel itself (its write hadn't reached the store yet, or
+was dropped), the record is retired without counting. The file goes with the store when it's
+wiped and stays under 4 MiB.
 
 ## What replay cannot cover
 
