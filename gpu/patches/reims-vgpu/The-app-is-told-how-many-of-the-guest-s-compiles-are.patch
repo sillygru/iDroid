@@ -6,31 +6,36 @@ Subject: [PATCH] The app is told how many of the guest's compiles are in
 
 The app shows a "compiling N shaders" note while the guest waits on shader compiles. With
 REIMS_VGPU_PRECOMPILE naming a directory, a thread of the host now writes `compiling` there: the
-compiles the pool holds queued or running (CompilePool::in_flight), whenever that number changes
-(read every 250 ms), and again every two seconds while it is not 0, so a file that has not been
-written for longer than that (left by a host that ended) reads as 0. It writes 0 and ends once the
-device is gone. The precompile replay's own creates do not go through the pool and are not
-counted: `progress` already says how far it got.
+compiles the pool holds queued or running (CompilePool::in_flight). It counts only while the app
+asks, by a `watch` file there, which it keeps while its note is on and shown; otherwise the thread
+looks for the file once a second and takes no lock of the pool. Watched, it reads the number every
+250 ms and writes it when it changes, and again every two seconds while it is not 0, so a file
+that has not been written for longer than that (left by a host that ended) reads as 0. It writes 0
+when the watch ends, and ends, writing 0, once the device is gone. The precompile replay's own
+creates do not go through the pool and are not counted: `progress` already says how far it got.
 
 Upstream-Status: Inappropriate [iDroid's app data directory]
 Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/reims-vgpu/src/graphics.rs            |  2 ++
- crates/reims-vgpu/src/graphics/compile.rs    |  6 ++++
- crates/reims-vgpu/src/graphics/precompile.rs | 30 +++++++++++++++++++-
- 3 files changed, 37 insertions(+), 1 deletion(-)
+ crates/reims-vgpu/src/graphics.rs            |  5 +++
+ crates/reims-vgpu/src/graphics/compile.rs    |  6 +++
+ crates/reims-vgpu/src/graphics/precompile.rs | 44 +++++++++++++++++++-
+ 3 files changed, 54 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 56cda1d1360742cad94f1854b7f517c72789569d..a216847877ec8034f121607d8b5cbe7c6c75d00c 100644
+index 56cda1d1360742cad94f1854b7f517c72789569d..9d42e8ee40a0d47ce276c3b037dce748346c49cf 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -5223,6 +5223,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5223,6 +5223,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              return;
          }
          let weak = Arc::downgrade(control);
 +        let watched = weak.clone();
-+        precompile::watch_compiles(move || Some(watched.upgrade()?.pool.in_flight()));
++        precompile::watch_compiles(move |counting| {
++            let me = watched.upgrade()?;
++            Some(if counting { me.pool.in_flight() } else { 0 })
++        });
          let _ = std::thread::Builder::new()
              .name("reims-vgpu.precompile".into())
              .spawn(move || {
@@ -52,7 +57,7 @@ index 675eafdbe9882c836fef34b74aed5a13d30cef23..e5ef88bd7277ab46a80b5bb7f67be88f
      /// none.
      pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
-index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..c202a52e43bfc1d98b5dd552aed03bb36c4d9888 100644
+index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..d1f73af5cda307f0337c018009029e6151fb2d51 100644
 --- a/crates/reims-vgpu/src/graphics/precompile.rs
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
 @@ -5,7 +5,8 @@
@@ -61,27 +66,41 @@ index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..c202a52e43bfc1d98b5dd552aed03bb3
  //! (`GraphicsControl::precompile`), so the store and the driver's cache are warm before the guest
 -//! asks; `stop` ends that early. `progress` says how far it got.
 +//! asks; `stop` ends that early. `progress` says how far it got, and `compiling` how many of the
-+//! guest's compiles are queued or running ([`watch_compiles`]).
++//! guest's compiles are queued or running, while the app's `watch` asks ([`watch_compiles`]).
  //!
  //! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
  //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
-@@ -335,6 +336,33 @@ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+@@ -335,6 +336,47 @@ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
      }
  }
  
-+/// Starts the thread that writes `compiling`: how many of the guest's compiles `count` says are
-+/// queued or running, so the app can show them. It writes when the number changes, and again
-+/// every [`COMPILING_FRESH`] while it is not 0, so a file older than twice that (a host that
-+/// ended) reads as 0. It ends, writing 0, once `count` gives `None`: the device is gone.
-+pub(crate) fn watch_compiles(count: impl Fn() -> Option<usize> + Send + 'static) {
++/// Starts the thread that writes `compiling`: how many of the guest's compiles `count(true)` says
++/// are queued or running, so the app can show them. It counts only while the app asks, by a `watch`
++/// file in the directory (its note is on and shown), and looks for that file once a second
++/// otherwise. While watched it writes when the number changes, and again every
++/// [`COMPILING_FRESH`] while it is not 0, so a file older than twice that (a host that ended)
++/// reads as 0; it writes 0 when the watch ends. It ends, writing 0, once `count` gives `None`:
++/// the device is gone.
++pub(crate) fn watch_compiles(count: impl Fn(bool) -> Option<usize> + Send + 'static) {
 +    let Some(store) = store() else { return };
 +    let path = store.dir.join("compiling");
++    let watch = store.dir.join("watch");
 +    let _ = std::thread::Builder::new()
 +        .name("reims-vgpu.compiling".into())
 +        .spawn(move || {
 +            reims_vgpu_vulkan::pacing::name_this_thread();
 +            let (mut shown, mut written) = (None, Instant::now());
-+            while let Some(n) = count() {
++            loop {
++                let watched = watch.exists();
++                // Unwatched, `count(false)` only says whether the device is still there.
++                let Some(n) = count(watched) else { break };
++                if !watched {
++                    if shown.take().is_some_and(|n| n > 0) {
++                        let _ = write_whole(&path, b"0\n");
++                    }
++                    std::thread::sleep(Duration::from_secs(1));
++                    continue;
++                }
 +                if shown != Some(n) || (n > 0 && written.elapsed() >= COMPILING_FRESH) {
 +                    let _ = write_whole(&path, format!("{n}\n").as_bytes());
 +                    shown = Some(n);

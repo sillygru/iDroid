@@ -237,6 +237,8 @@ final class PerformanceOverlay extends TextView {
         String path = null;
         if (s.mixed) {
             fps = String.format(Locale.US, "Mixed G:%.0f L:%.0f", s.primaryFps, s.secondaryFps);
+            // The frame rates say "mixed" already; without them the path says it alone.
+            if (!shown[Item.FPS.ordinal()]) path = "mixed";
         } else if ("offline".equals(s.path)) {
             fps = "Deliv --";
             path = "offline";

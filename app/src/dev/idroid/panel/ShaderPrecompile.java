@@ -12,6 +12,24 @@ import java.util.List;
 final class ShaderPrecompile {
     static final String ENV = "REIMS_VGPU_PRECOMPILE";
 
+    /**
+     * Asks gpu-host to count the guest's compiles into `compiling` (its `watch` file), or to stop:
+     * while the note is on and shown, and not otherwise, as the count costs it a lock each turn.
+     */
+    static void watch(File dir, boolean on) {
+        File file = new File(dir, "watch");
+        try {
+            if (on) {
+                dir.mkdirs();
+                file.createNewFile();
+            } else {
+                file.delete();
+            }
+        } catch (IOException ignored) {
+            // The note then shows the precompile's progress alone.
+        }
+    }
+
     /** A `compiling` the host has not written again for this long is left from one that ended. */
     static final long COMPILING_STALE_MS = 5_000;
     /** A `progress` of a running replay not written again for this long is left from one that ended. */

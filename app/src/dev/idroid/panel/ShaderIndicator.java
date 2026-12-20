@@ -97,6 +97,10 @@ final class ShaderIndicator extends TextView {
     /** `overlay`, shown at the top centre, which a note in a top corner keeps clear of. */
     void keepBelow(View overlay) {
         above = overlay;
+        // Its first layout after it shows, and every change of its height, move the note too.
+        overlay.addOnLayoutChangeListener((v, l, t, r, b, ol, ot, or, ob) -> {
+            if (b != ob || t != ot) place();
+        });
     }
 
     static boolean enabled(Context c) {
@@ -117,7 +121,8 @@ final class ShaderIndicator extends TextView {
 
     /** Hidden by `hidden`, or polling and placed in the chosen corner when on. */
     void sync(boolean hidden) {
-        if (hidden || !enabled(getContext())) {
+        // Under CPU rendering Settings offers no switch for it: off, its choice kept for later.
+        if (hidden || !enabled(getContext()) || Gpu.cpuChosen(getContext())) {
             stop();
             setVisibility(View.GONE);
             return;
@@ -126,12 +131,14 @@ final class ShaderIndicator extends TextView {
         place();
         if (running) return;
         running = true;
+        ShaderPrecompile.watch(dir, true);
         removeCallbacks(poll);
         update();
         postDelayed(poll, POLL_MS);
     }
 
     void stop() {
+        if (running) ShaderPrecompile.watch(dir, false);
         running = false;
         removeCallbacks(poll);
     }
