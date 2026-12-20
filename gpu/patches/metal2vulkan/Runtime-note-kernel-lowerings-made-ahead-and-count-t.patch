@@ -26,10 +26,10 @@ Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 ---
  crates/metal2vulkan-runtime/src/cache.rs      |   3 +
  crates/metal2vulkan-runtime/src/lib.rs        |   2 +
- crates/metal2vulkan-runtime/src/pipeline.rs   |  22 +-
- .../metal2vulkan-runtime/src/precompiled.rs   | 337 ++++++++++++++++++
+ crates/metal2vulkan-runtime/src/pipeline.rs   |  23 +-
+ .../metal2vulkan-runtime/src/precompiled.rs   | 377 ++++++++++++++++++
  crates/metal2vulkan/tests/api_signatures.tsv  |   1 +
- 5 files changed, 364 insertions(+), 1 deletion(-)
+ 5 files changed, 405 insertions(+), 1 deletion(-)
  create mode 100644 crates/metal2vulkan-runtime/src/precompiled.rs
 
 diff --git a/crates/metal2vulkan-runtime/src/cache.rs b/crates/metal2vulkan-runtime/src/cache.rs
@@ -74,17 +74,17 @@ index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc
  pub use positions::SamplePosition;
  pub use queue::CommandQueue;
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 13239a96132576cfa54564882b834f1997646b78..4bee56756efe30165bab54b7aeca88384420123b 100644
+index 13239a96132576cfa54564882b834f1997646b78..f05102afa6a4ccc2f94ed21d71a671acb4c39782 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
-@@ -59,6 +59,7 @@
- 
- use crate::arrays::BINDINGS;
- use crate::cache;
+@@ -68,6 +68,7 @@ use crate::encoder::{
+ use crate::error::{Error, Gap, IndirectCommandsKind, KernelInputKind, Refusal};
+ use crate::hazard::Access;
+ use crate::kernel_map::{Aliases, Chroma, KernelKey, Memo};
 +use crate::precompiled;
- use crate::counters::{FirstUse, Gauge, Metric, TranslatorCall, VariantMake, VariantStart};
- use crate::device::{lock, Core};
- use crate::encoder::{
+ use crate::reaper::{Free, Job};
+ use crate::ring::CHUNK;
+ use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
 @@ -1263,7 +1264,14 @@ impl crate::Device {
                      descriptor,
                      (&Aliases::default(), 0, Chroma::default()),
@@ -111,7 +111,7 @@ index 13239a96132576cfa54564882b834f1997646b78..4bee56756efe30165bab54b7aeca8838
      }
      kept
  }
-@@ -1800,12 +1811,21 @@ pub(crate) fn lower(
+@@ -1800,12 +1811,22 @@ pub(crate) fn lower(
      let translator = &core.translator;
      let key = translator.function_compile_key(function, inputs);
      core.counters.count(Metric::Translations);
@@ -126,8 +126,9 @@ index 13239a96132576cfa54564882b834f1997646b78..4bee56756efe30165bab54b7aeca8838
 +    if precompiled::is_precompiling() {
 +        core.caches.precompiled.made(key.digest(), nanos);
 +    } else {
-+        // A lowering made ahead whose write had not reached the cache directory, or was dropped:
-+        // the guest waited for it after all, and its own write must not be counted later.
++        // A lowering made ahead whose write had not reached the cache directory, or was dropped,
++        // or one still being made ahead: the guest waited for it after all, and neither its own
++        // write nor the one made ahead must be counted later.
 +        core.caches.precompiled.retire(key.digest());
 +    }
      Ok(lowered)
@@ -135,10 +136,10 @@ index 13239a96132576cfa54564882b834f1997646b78..4bee56756efe30165bab54b7aeca8838
  
 diff --git a/crates/metal2vulkan-runtime/src/precompiled.rs b/crates/metal2vulkan-runtime/src/precompiled.rs
 new file mode 100644
-index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd7637f0c9
+index 0000000000000000000000000000000000000000..205b16ef7615add1d8224d7b93df14a43d0466e8
 --- /dev/null
 +++ b/crates/metal2vulkan-runtime/src/precompiled.rs
-@@ -0,0 +1,337 @@
+@@ -0,0 +1,377 @@
 +// SPDX-License-Identifier: GPL-2.0-or-later OR LGPL-3.0-or-later
 +//! Kernels lowered ahead of their first use, and that use.
 +//!
@@ -156,7 +157,7 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +//! and for the `u` line of every lowering not used yet, its own included.
 +
 +use std::cell::Cell;
-+use std::collections::HashMap;
++use std::collections::{HashMap, HashSet};
 +use std::fs::OpenOptions;
 +use std::io::Write;
 +use std::path::{Path, PathBuf};
@@ -175,6 +176,10 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +
 +/// The bytes of a `u` line: `u`, a space, 64 hex digits and the line's end.
 +const USED_LINE: u64 = 67;
++
++/// The most keys of lowerings guests made themselves that a device remembers
++/// ([`Precompiled::retire`]).
++const LOWERED_BOUND: usize = 1 << 16;
 +
 +/// The least time between two logs of the totals.
 +const LOG_EVERY_NANOS: u64 = 10_000_000_000;
@@ -211,6 +216,9 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +    /// The lowerings made ahead and not yet used, with the translator's nanoseconds, read from
 +    /// the file at the first look.
 +    unused: OnceLock<Mutex<HashMap<Hash256, u64>>>,
++    /// The lowerings guests made themselves in this process, so one made ahead that finishes
++    /// after a guest's is not noted ([`Precompiled::retire`]). Locked only under `unused`.
++    lowered: Mutex<HashSet<Hash256>>,
 +    /// First uses since the process began.
 +    hits: AtomicU64,
 +    /// Their translator nanoseconds.
@@ -226,6 +234,7 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +            path: dir.map(|dir| dir.join(FILE)),
 +            bound: FILE_BOUND,
 +            unused: OnceLock::new(),
++            lowered: Mutex::new(HashSet::new()),
 +            hits: AtomicU64::new(0),
 +            saved: AtomicU64::new(0),
 +            logged: AtomicU64::new(0),
@@ -248,7 +257,7 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +            return;
 +        };
 +        let mut unused = lock(self.unused());
-+        if unused.contains_key(&key) {
++        if unused.contains_key(&key) || lock(&self.lowered).contains(&key) {
 +            return;
 +        }
 +        let line = format!("p {} {nanos}\n", hex(&key));
@@ -292,11 +301,26 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +}
 +
 +impl Precompiled {
-+    /// Notes the lowering of digest `key`, lowered again by a guest outside [`precompiling`], as
-+    /// used without counting it: what was made ahead saved that guest nothing.
++    /// Notes the lowering of digest `key`, lowered by a guest outside [`precompiling`], as used
++    /// without counting it: what was made ahead saved that guest nothing. The key is remembered,
++    /// so a lowering of it made ahead that finishes later is not noted either: a guest's
++    /// lowering and one made ahead of the same kernel can run at once, and either may end first.
++    /// Past [`LOWERED_BOUND`] keys the memory starts again, which can at worst count one such
++    /// late lowering as saved.
 +    pub(crate) fn retire(&self, key: &[u8]) {
-+        if let (Some(path), Ok(key)) = (&self.path, Hash256::try_from(key)) {
-+            self.take(path, key);
++        let (Some(path), Ok(key)) = (&self.path, Hash256::try_from(key)) else {
++            return;
++        };
++        let mut unused = lock(self.unused());
++        {
++            let mut lowered = lock(&self.lowered);
++            if lowered.len() >= LOWERED_BOUND {
++                lowered.clear();
++            }
++            lowered.insert(key);
++        }
++        if unused.remove(&key).is_some() {
++            append(path, &format!("u {}\n", hex(&key)));
 +        }
 +    }
 +
@@ -365,6 +389,23 @@ index 0000000000000000000000000000000000000000..45f23bd0102876f53f3cda4a282e3bcd
 +#[cfg(test)]
 +mod tests {
 +    use super::*;
++
++    #[test]
++    fn a_lowering_made_ahead_after_a_guests_is_not_counted() {
++        let dir = std::env::temp_dir().join(format!("m2v-precompiled-late-{}", std::process::id()));
++        let _ = std::fs::remove_dir_all(&dir);
++        std::fs::create_dir_all(&dir).unwrap();
++        let key = [9u8; 32];
++        let first = Precompiled::new(Some(&dir));
++        first.retire(&key);
++        first.made(&key, 3_000_000);
++        first.read(&key);
++        assert_eq!(first.hits.load(Ordering::Relaxed), 0);
++        let later = Precompiled::new(Some(&dir));
++        later.read(&key);
++        assert_eq!(later.hits.load(Ordering::Relaxed), 0);
++        let _ = std::fs::remove_dir_all(&dir);
++    }
 +
 +    #[test]
 +    fn a_used_lowering_is_not_counted_again() {
