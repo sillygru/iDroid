@@ -746,6 +746,7 @@ public final class SettingsActivity extends Activity {
         else if (titleRes == R.string.camera_wide) summaryRes = R.string.camera_wide_detail;
         else if (titleRes == R.string.settings_beta) summaryRes = R.string.settings_beta_detail;
         else if (titleRes == R.string.settings_performance) summaryRes = R.string.settings_performance_detail;
+        else if (titleRes == R.string.settings_shader_note) summaryRes = R.string.settings_shader_note_detail;
         else if (titleRes == R.string.settings_feedback) summaryRes = R.string.settings_feedback_detail;
         else if (titleRes == R.string.settings_logs) summaryRes = R.string.settings_logs_detail;
         else if (titleRes == R.string.logs_text) summaryRes = R.string.logs_text_detail;
@@ -967,6 +968,11 @@ public final class SettingsActivity extends Activity {
         indexSetting(R.string.settings_performance,
                 "performance overlay fps frame rate 性能 浮层 帧率", Page.DISPLAY,
                 R.drawable.ic_ui_home_display, indigo);
+        if (!Gpu.cpuChosen(this)) {
+            indexSetting(R.string.settings_shader_note,
+                    "shader compile compiling precompile pipeline 着色器 编译", Page.DISPLAY,
+                    R.drawable.ic_ui_home_display, indigo);
+        }
         if (Gpu.carriesBundledDriver(this)) {
             List<Gpu.DriverMode> modes = Gpu.driverModes(this);
             boolean panvk = modes.contains(Gpu.DriverMode.PANVK);
@@ -1487,9 +1493,42 @@ public final class SettingsActivity extends Activity {
                     : Device.current(this).words(getString(R.string.display_next_boot)));
         }
         g = group(null);
+        // Its items and the shader note's choices are cards of their own, shown while switched on.
+        final View[] itemsCard = new View[1];
         ui.switchRow(g, getString(R.string.settings_performance),
                 getString(R.string.settings_performance_detail), PerformanceOverlay.enabled(this),
-                (button, checked) -> PerformanceOverlay.setEnabled(this, checked));
+                (button, checked) -> {
+                    PerformanceOverlay.setEnabled(this, checked);
+                    itemsCard[0].setVisibility(checked ? View.VISIBLE : View.GONE);
+                });
+        LinearLayout items = group(null);
+        for (PerformanceOverlay.Item item : PerformanceOverlay.Item.values()) {
+            ui.switchRow(items, getString(item.label), null, item.shown(this),
+                    (button, checked) -> item.show(this, checked));
+        }
+        items.setVisibility(PerformanceOverlay.enabled(this) ? View.VISIBLE : View.GONE);
+        itemsCard[0] = items;
+        if (!Gpu.cpuChosen(this)) {
+            LinearLayout shaderGroup = group(null);
+            final View[] choicesCard = new View[1];
+            ui.switchRow(shaderGroup, getString(R.string.settings_shader_note),
+                    getString(R.string.settings_shader_note_detail), ShaderIndicator.enabled(this),
+                    (button, checked) -> {
+                        ShaderIndicator.setEnabled(this, checked);
+                        choicesCard[0].setVisibility(checked ? View.VISIBLE : View.GONE);
+                    });
+            LinearLayout choices = group(null);
+            final TextView[] cornerDetail = new TextView[1];
+            cornerDetail[0] = ui.row(choices, getString(R.string.settings_shader_corner),
+                    getString(ShaderIndicator.Corner.current(this).label),
+                    v -> chooseShaderCorner(cornerDetail[0]));
+            ui.switchRow(choices, getString(R.string.settings_shader_precompile),
+                    getString(R.string.settings_shader_precompile_detail),
+                    ShaderIndicator.showsPrecompile(this),
+                    (button, checked) -> ShaderIndicator.setShowsPrecompile(this, checked));
+            choices.setVisibility(ShaderIndicator.enabled(this) ? View.VISIBLE : View.GONE);
+            choicesCard[0] = choices;
+        }
         if (Gpu.carriesBundledDriver(this)) {
             List<Gpu.DriverMode> modes = Gpu.driverModes(this);
             Gpu.DriverMode driver = Gpu.DriverMode.current(this);
@@ -1888,6 +1927,17 @@ public final class SettingsActivity extends Activity {
             modes[which].save(this);
             render();
         });
+    }
+
+    private void chooseShaderCorner(TextView detail) {
+        ShaderIndicator.Corner[] corners = ShaderIndicator.Corner.values();
+        String[] labels = new String[corners.length];
+        for (int i = 0; i < corners.length; i++) labels[i] = getString(corners[i].label);
+        ui.choose(getString(R.string.settings_shader_corner), labels,
+                ShaderIndicator.Corner.current(this).ordinal(), which -> {
+                    corners[which].save(this);
+                    if (detail != null) detail.setText(labels[which]);
+                });
     }
 
     private void chooseDriverMode(Gpu.DriverMode current) {

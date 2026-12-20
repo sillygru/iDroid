@@ -1,0 +1,25 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <string name="perf_item_fps">交付帧率</string>
+    <string name="perf_item_mode">屏幕刷新率</string>
+    <string name="perf_item_path">渲染路径</string>
+    <string name="perf_item_target">请求的刷新率</string>
+    <string name="perf_item_link">连接状态</string>
+    <string name="perf_item_panel">屏幕开关状态</string>
+
+    <string name="settings_shader_note">着色器编译提示</string>
+    <string name="settings_shader_note_detail">在屏幕一角显示正在编译的着色器数量</string>
+    <string name="settings_shader_corner">位置</string>
+    <string name="shader_corner_top_left">左上角</string>
+    <string name="shader_corner_top_right">右上角</string>
+    <string name="shader_corner_bottom_left">左下角</string>
+    <string name="shader_corner_bottom_right">右下角</string>
+    <string name="settings_shader_precompile">显示预编译进度</string>
+    <string name="settings_shader_precompile_detail">更新清除 GPU 缓存后，已保存的着色器重新编译的进度</string>
+
+    <plurals name="shader_compiling">
+        <item quantity="other">正在编译 %1$d 个着色器</item>
+    </plurals>
+    <string name="shader_precompiling">正在编译着色器 %1$d/%2$d</string>
+</resources>

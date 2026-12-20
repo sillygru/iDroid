@@ -51,6 +51,7 @@ public final class MainActivity extends Activity {
     private int appliedThemeMode = ThemePrefs.SYSTEM;
     private GuestQuickActions quickActions;
     private PerformanceOverlay performance;
+    private ShaderIndicator shaders;
     private HomeReady homeReady;
     private OrientationLockSync orientationLock;
     private int appliedOrientation = android.content.pm.ActivityInfo.SCREEN_ORIENTATION_UNSPECIFIED;
@@ -391,6 +392,11 @@ public final class MainActivity extends Activity {
                 android.widget.FrameLayout.LayoutParams.WRAP_CONTENT);
         overlayParams.gravity = android.view.Gravity.TOP | android.view.Gravity.CENTER_HORIZONTAL;
         root.addView(performance, overlayParams);
+        shaders = new ShaderIndicator(this);
+        shaders.keepBelow(performance);
+        root.addView(shaders, new android.widget.FrameLayout.LayoutParams(
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT,
+                android.widget.FrameLayout.LayoutParams.WRAP_CONTENT));
         setContentView(root);
         if (device == Device.PHONE && hasPip(this)) panel.onLayout(this::updatePip);
         if (Build.VERSION.SDK_INT >= 30) installImmersiveInsetsListener();
@@ -880,6 +886,7 @@ public final class MainActivity extends Activity {
         boolean hidden = !resumed || inPip
                 || (macControls != null && macControls.isBarOpen());
         performance.sync(hidden);
+        if (shaders != null) shaders.sync(hidden);
     }
     @Override
     public void onPictureInPictureModeChanged(boolean small, android.content.res.Configuration config) {
@@ -998,6 +1005,7 @@ public final class MainActivity extends Activity {
         volumeKeys.cancel();
         if (bootHelp != null) bootHelp.hide();
         if (performance != null) performance.stop();
+        if (shaders != null) shaders.stop();
         View decor = getWindow().peekDecorView();
         if (decor != null) decor.removeCallbacks(reapplyImmersive);
         if (mic != null) mic.focus(false);

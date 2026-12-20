@@ -34,6 +34,33 @@ import java.util.Locale;
 final class PerformanceOverlay extends TextView {
     private static final long SAMPLE_MS = 1000;
     private static final String FILE = "perf-overlay";
+    static final String PREFS = "perf-overlay";
+
+    /** What the overlay can show, each turned on or off in Settings; all on by default. */
+    enum Item {
+        FPS("fps", R.string.perf_item_fps),
+        MODE("mode", R.string.perf_item_mode),
+        PATH("path", R.string.perf_item_path),
+        TARGET("target", R.string.perf_item_target),
+        LINK("link", R.string.perf_item_link),
+        PANEL("panel", R.string.perf_item_panel);
+
+        final String key;
+        final int label;
+
+        Item(String key, int label) {
+            this.key = key;
+            this.label = label;
+        }
+
+        boolean shown(Context c) {
+            return c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).getBoolean("item." + key, true);
+        }
+
+        void show(Context c, boolean on) {
+            c.getSharedPreferences(PREFS, Context.MODE_PRIVATE).edit().putBoolean("item." + key, on).apply();
+        }
+    }
 
     static final class Sample {
         final boolean valid;
@@ -136,7 +163,6 @@ final class PerformanceOverlay extends TextView {
             setVisibility(View.GONE);
             return;
         }
-        setVisibility(View.VISIBLE);
         requestApplyInsets();
         if (running) return;
         removeCallbacks(sample);
@@ -205,34 +231,75 @@ final class PerformanceOverlay extends TextView {
         return hz > 0 ? "Mode " + hz + " Hz" : "Mode --";
     }
 
-    static String formatFirstLine(Sample s, int modeHz) {
-        String mode = formatMode(modeHz);
+    /** The overlay's first line, of the items `shown` (indexed by {@link Item#ordinal}). */
+    static String formatFirstLine(Sample s, int modeHz, boolean[] shown) {
+        String fps;
+        String path = null;
         if (s.mixed) {
-            return String.format(Locale.US, "Mixed G:%.0f L:%.0f | %s",
-                    s.primaryFps, s.secondaryFps, mode);
+            fps = String.format(Locale.US, "Mixed G:%.0f L:%.0f", s.primaryFps, s.secondaryFps);
+        } else if ("offline".equals(s.path)) {
+            fps = "Deliv --";
+            path = "offline";
+        } else {
+            fps = String.format(Locale.US, "Deliv %.0f fps", s.primaryFps);
+            path = s.path != null ? s.path : "--";
         }
-        if ("offline".equals(s.path)) {
-            return String.format(Locale.US, "Deliv -- | %s | offline", mode);
+        return join(shown, fps, formatMode(modeHz), path);
+    }
+
+    /** The parts `shown` of FPS, MODE and PATH, a null part left out, joined by " | ". */
+    private static String join(boolean[] shown, String fps, String mode, String path) {
+        StringBuilder line = new StringBuilder();
+        String[] parts = {fps, mode, path};
+        Item[] items = {Item.FPS, Item.MODE, Item.PATH};
+        for (int i = 0; i < parts.length; i++) {
+            if (parts[i] == null || !shown[items[i].ordinal()]) continue;
+            if (line.length() > 0) line.append(" | ");
+            line.append(parts[i]);
         }
-        return String.format(Locale.US, "Deliv %.0f fps | %s | %s",
-                s.primaryFps, mode, s.path != null ? s.path : "--");
+        return line.toString();
+    }
+
+    private boolean[] shown() {
+        Item[] items = Item.values();
+        boolean[] shown = new boolean[items.length];
+        for (Item item : items) shown[item.ordinal()] = item.shown(getContext());
+        return shown;
     }
 
     private void renderWaiting(PanelView.PerformanceSnapshot state) {
-        String first = String.format(Locale.US, "Deliv -- | %s | %s",
-                formatMode(modeHz()), state.connected ? "sampling" : "offline");
-        setText(first + "\n" + secondLine(state));
+        boolean[] shown = shown();
+        String first = join(shown, "Deliv --", formatMode(modeHz()),
+                state.connected ? "sampling" : "offline");
+        show(first, secondLine(state, shown));
     }
 
     private void renderSample(Sample s, PanelView.PerformanceSnapshot state) {
-        setText(formatFirstLine(s, modeHz()) + "\n" + secondLine(state));
+        boolean[] shown = shown();
+        show(formatFirstLine(s, modeHz(), shown), secondLine(state, shown));
     }
 
-    private static String secondLine(PanelView.PerformanceSnapshot state) {
-        return String.format(Locale.US, "Req %s | Link %s | Panel %s",
-                state.requestedHz > 0 ? state.requestedHz + " Hz" : "--",
-                state.connected ? "up" : "down",
-                state.panelOn ? "on" : "off");
+    /** The lines that have something in them; none, and the overlay is hidden. */
+    private void show(String first, String second) {
+        String text = first.isEmpty() ? second : second.isEmpty() ? first : first + "\n" + second;
+        setText(text);
+        setVisibility(text.isEmpty() ? View.GONE : View.VISIBLE);
+    }
+
+    static String secondLine(PanelView.PerformanceSnapshot state, boolean[] shown) {
+        StringBuilder line = new StringBuilder();
+        if (shown[Item.TARGET.ordinal()]) {
+            line.append("Req ").append(state.requestedHz > 0 ? state.requestedHz + " Hz" : "--");
+        }
+        if (shown[Item.LINK.ordinal()]) {
+            if (line.length() > 0) line.append(" | ");
+            line.append("Link ").append(state.connected ? "up" : "down");
+        }
+        if (shown[Item.PANEL.ordinal()]) {
+            if (line.length() > 0) line.append(" | ");
+            line.append("Panel ").append(state.panelOn ? "on" : "off");
+        }
+        return line.toString();
     }
 
     @Override

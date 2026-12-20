@@ -1,0 +1,101 @@
+From 0000000000000000000000000000000000000000 Mon Sep 17 00:00:00 2001
+From: gru <109289031+sillygru@users.noreply.github.com>
+Date: Sun, 20 Dec 2026 11:27:56 +0000
+Subject: [PATCH] The app is told how many of the guest's compiles are in
+ flight
+
+The app shows a "compiling N shaders" note while the guest waits on shader compiles. With
+REIMS_VGPU_PRECOMPILE naming a directory, a thread of the host now writes `compiling` there: the
+compiles the pool holds queued or running (CompilePool::in_flight), whenever that number changes
+(read every 250 ms), and again every two seconds while it is not 0, so a file that has not been
+written for longer than that (left by a host that ended) reads as 0. It writes 0 and ends once the
+device is gone. The precompile replay's own creates do not go through the pool and are not
+counted: `progress` already says how far it got.
+
+Upstream-Status: Inappropriate [iDroid's app data directory]
+Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
+Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
+---
+ crates/reims-vgpu/src/graphics.rs            |  2 ++
+ crates/reims-vgpu/src/graphics/compile.rs    |  6 ++++
+ crates/reims-vgpu/src/graphics/precompile.rs | 30 +++++++++++++++++++-
+ 3 files changed, 37 insertions(+), 1 deletion(-)
+
+diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
+index 56cda1d1360742cad94f1854b7f517c72789569d..a216847877ec8034f121607d8b5cbe7c6c75d00c 100644
+--- a/crates/reims-vgpu/src/graphics.rs
++++ b/crates/reims-vgpu/src/graphics.rs
+@@ -5223,6 +5223,8 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+             return;
+         }
+         let weak = Arc::downgrade(control);
++        let watched = weak.clone();
++        precompile::watch_compiles(move || Some(watched.upgrade()?.pool.in_flight()));
+         let _ = std::thread::Builder::new()
+             .name("reims-vgpu.precompile".into())
+             .spawn(move || {
+diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
+index 675eafdbe9882c836fef34b74aed5a13d30cef23..e5ef88bd7277ab46a80b5bb7f67be88f0f00c3b7 100644
+--- a/crates/reims-vgpu/src/graphics/compile.rs
++++ b/crates/reims-vgpu/src/graphics/compile.rs
+@@ -595,6 +595,12 @@ impl CompilePool {
+         state.waiting() > 0 || !state.running.is_empty() || state.prepasses_running > 0
+     }
+ 
++    /// How many compiles are queued or running.
++    pub(crate) fn in_flight(&self) -> usize {
++        let state = self.shared.state.lock();
++        state.waiting() + state.running.values().sum::<usize>() + state.prepasses_running
++    }
++
+     /// Hands `job`, the compile of `of`, to the threads, or gives it back where the pool has
+     /// none.
+     pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
+diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
+index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..c202a52e43bfc1d98b5dd552aed03bb36c4d9888 100644
+--- a/crates/reims-vgpu/src/graphics/precompile.rs
++++ b/crates/reims-vgpu/src/graphics/precompile.rs
+@@ -5,7 +5,8 @@
+ //! ids zeroed and its libraries' content keys) and each library's bytes once, by key. A `force`
+ //! file there makes the host make every entry again in the background
+ //! (`GraphicsControl::precompile`), so the store and the driver's cache are warm before the guest
+-//! asks; `stop` ends that early. `progress` says how far it got.
++//! asks; `stop` ends that early. `progress` says how far it got, and `compiling` how many of the
++//! guest's compiles are queued or running ([`watch_compiles`]).
+ //!
+ //! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
+ //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
+@@ -335,6 +336,33 @@ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+     }
+ }
+ 
++/// Starts the thread that writes `compiling`: how many of the guest's compiles `count` says are
++/// queued or running, so the app can show them. It writes when the number changes, and again
++/// every [`COMPILING_FRESH`] while it is not 0, so a file older than twice that (a host that
++/// ended) reads as 0. It ends, writing 0, once `count` gives `None`: the device is gone.
++pub(crate) fn watch_compiles(count: impl Fn() -> Option<usize> + Send + 'static) {
++    let Some(store) = store() else { return };
++    let path = store.dir.join("compiling");
++    let _ = std::thread::Builder::new()
++        .name("reims-vgpu.compiling".into())
++        .spawn(move || {
++            reims_vgpu_vulkan::pacing::name_this_thread();
++            let (mut shown, mut written) = (None, Instant::now());
++            while let Some(n) = count() {
++                if shown != Some(n) || (n > 0 && written.elapsed() >= COMPILING_FRESH) {
++                    let _ = write_whole(&path, format!("{n}\n").as_bytes());
++                    shown = Some(n);
++                    written = Instant::now();
++                }
++                std::thread::sleep(Duration::from_millis(250));
++            }
++            let _ = write_whole(&path, b"0\n");
++        });
++}
++
++/// How often `compiling` is written again while compiles are in flight.
++const COMPILING_FRESH: Duration = Duration::from_secs(2);
++
+ /// Asks the writer to prune, after what it has queued.
+ pub(crate) fn prune_now() {
+     if let Some(store) = store() {

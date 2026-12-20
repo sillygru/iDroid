@@ -1,0 +1,29 @@
+<?xml version="1.0" encoding="utf-8"?>
+<!-- SPDX-License-Identifier: GPL-3.0-or-later -->
+<resources>
+    <!-- What the performance overlay can show, each a switch in Settings › Display and graphics. -->
+    <string name="perf_item_fps">Delivered frame rate</string>
+    <string name="perf_item_mode">Screen refresh rate</string>
+    <string name="perf_item_path">Rendering path</string>
+    <string name="perf_item_target">Requested refresh rate</string>
+    <string name="perf_item_link">Link state</string>
+    <string name="perf_item_panel">Screen on or off</string>
+
+    <string name="settings_shader_note">Shader compile note</string>
+    <string name="settings_shader_note_detail">Shows how many shaders are compiling, in a corner of the screen</string>
+    <string name="settings_shader_corner">Corner</string>
+    <string name="shader_corner_top_left">Top left</string>
+    <string name="shader_corner_top_right">Top right</string>
+    <string name="shader_corner_bottom_left">Bottom left</string>
+    <string name="shader_corner_bottom_right">Bottom right</string>
+    <string name="settings_shader_precompile">Show precompile progress</string>
+    <string name="settings_shader_precompile_detail">How far the saved shaders have compiled again, after an update cleared the GPU cache</string>
+
+    <!-- The note itself: shaders the system waits on now. -->
+    <plurals name="shader_compiling">
+        <item quantity="one">Compiling %1$d shader</item>
+        <item quantity="other">Compiling %1$d shaders</item>
+    </plurals>
+    <!-- The note itself: the saved shaders compiled ahead of their use, %1$d of %2$d done. -->
+    <string name="shader_precompiling">Compiling %1$d of %2$d shaders</string>
+</resources>
