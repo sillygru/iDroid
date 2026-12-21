@@ -66,6 +66,7 @@ final class ShaderIndicator extends TextView {
         @Override
         public void run() {
             if (!running) return;
+            ShaderPrecompile.watch(dir, true);
             update();
             postDelayed(this, POLL_MS);
         }
@@ -138,7 +139,8 @@ final class ShaderIndicator extends TextView {
     }
 
     void stop() {
-        if (running) ShaderPrecompile.watch(dir, false);
+        // Also a `watch` an app process that ended left, which this one never started.
+        ShaderPrecompile.watch(dir, false);
         running = false;
         removeCallbacks(poll);
     }

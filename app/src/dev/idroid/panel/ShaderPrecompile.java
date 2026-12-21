@@ -15,13 +15,15 @@ final class ShaderPrecompile {
     /**
      * Asks gpu-host to count the guest's compiles into `compiling` (its `watch` file), or to stop:
      * while the note is on and shown, and not otherwise, as the count costs it a lock each turn.
+     * The host takes a `watch` not touched for 5 s as left by an app process that ended, so the
+     * note touches it again at each poll.
      */
     static void watch(File dir, boolean on) {
         File file = new File(dir, "watch");
         try {
             if (on) {
                 dir.mkdirs();
-                file.createNewFile();
+                if (!file.createNewFile()) file.setLastModified(System.currentTimeMillis());
             } else {
                 file.delete();
             }

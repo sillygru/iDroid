@@ -18,16 +18,16 @@ Upstream-Status: Inappropriate [iDroid's app data directory]
 Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
 Co-Authored-By: Claude Opus 5.5 <noreply@anthropic.com>
 ---
- crates/reims-vgpu/src/graphics.rs            |  5 +++
+ crates/reims-vgpu/src/graphics.rs            |  5 ++
  crates/reims-vgpu/src/graphics/compile.rs    |  6 +++
- crates/reims-vgpu/src/graphics/precompile.rs | 44 +++++++++++++++++++-
- 3 files changed, 54 insertions(+), 1 deletion(-)
+ crates/reims-vgpu/src/graphics/precompile.rs | 53 +++++++++++++++++++-
+ 3 files changed, 63 insertions(+), 1 deletion(-)
 
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 56cda1d1360742cad94f1854b7f517c72789569d..9d42e8ee40a0d47ce276c3b037dce748346c49cf 100644
+index 3a8a6188becc3308251ae2c98eb265f5d887ba0e..af6e210395c733e745ab46c227d141d5f15f5a39 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
-@@ -5223,6 +5223,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5716,6 +5716,11 @@ impl<P: ApiPlatform> GraphicsControl<P> {
              return;
          }
          let weak = Arc::downgrade(control);
@@ -40,10 +40,10 @@ index 56cda1d1360742cad94f1854b7f517c72789569d..9d42e8ee40a0d47ce276c3b037dce748
              .name("reims-vgpu.precompile".into())
              .spawn(move || {
 diff --git a/crates/reims-vgpu/src/graphics/compile.rs b/crates/reims-vgpu/src/graphics/compile.rs
-index 675eafdbe9882c836fef34b74aed5a13d30cef23..e5ef88bd7277ab46a80b5bb7f67be88f0f00c3b7 100644
+index 05f809ba880d638f12018f0b2ad31f9063a83213..d360879a1a380c3846c2c846c4c21503c345ab59 100644
 --- a/crates/reims-vgpu/src/graphics/compile.rs
 +++ b/crates/reims-vgpu/src/graphics/compile.rs
-@@ -595,6 +595,12 @@ impl CompilePool {
+@@ -686,6 +686,12 @@ impl CompilePool {
          state.waiting() > 0 || !state.running.is_empty() || state.prepasses_running > 0
      }
  
@@ -57,7 +57,7 @@ index 675eafdbe9882c836fef34b74aed5a13d30cef23..e5ef88bd7277ab46a80b5bb7f67be88f
      /// none.
      pub(crate) fn submit(&self, of: CompileOf, job: CompileJob) -> Result<(), CompileJob> {
 diff --git a/crates/reims-vgpu/src/graphics/precompile.rs b/crates/reims-vgpu/src/graphics/precompile.rs
-index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..d1f73af5cda307f0337c018009029e6151fb2d51 100644
+index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..82558b0ec1828300eb9fdd890490d9ea792b7ad6 100644
 --- a/crates/reims-vgpu/src/graphics/precompile.rs
 +++ b/crates/reims-vgpu/src/graphics/precompile.rs
 @@ -5,7 +5,8 @@
@@ -70,16 +70,17 @@ index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..d1f73af5cda307f0337c018009029e61
  //!
  //! An entry is `MAGIC`, the form's length (u32), the form, the library count (u32), each library's
  //! offset (u32) and key, then the first time it was seen (u64, milliseconds since the host
-@@ -335,6 +336,47 @@ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
+@@ -335,6 +336,56 @@ pub(crate) fn progress(state: &str, done: usize, total: usize, skipped: usize) {
      }
  }
  
 +/// Starts the thread that writes `compiling`: how many of the guest's compiles `count(true)` says
 +/// are queued or running, so the app can show them. It counts only while the app asks, by a `watch`
-+/// file in the directory (its note is on and shown), and looks for that file once a second
-+/// otherwise. While watched it writes when the number changes, and again every
-+/// [`COMPILING_FRESH`] while it is not 0, so a file older than twice that (a host that ended)
-+/// reads as 0; it writes 0 when the watch ends. It ends, writing 0, once `count` gives `None`:
++/// file in the directory that it touches while its note is on and shown, and looks for that file
++/// once a second otherwise. A `watch` not touched for [`WATCH_FRESH`] is one an app process that
++/// ended left behind, and asks for nothing. While watched it writes when the number changes, and
++/// again every [`COMPILING_FRESH`] while it is not 0, so a file older than twice that (a host that
++/// ended) reads as 0; it writes 0 when the watch ends. It ends, writing 0, once `count` gives `None`:
 +/// the device is gone.
 +pub(crate) fn watch_compiles(count: impl Fn(bool) -> Option<usize> + Send + 'static) {
 +    let Some(store) = store() else { return };
@@ -91,7 +92,11 @@ index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..d1f73af5cda307f0337c018009029e61
 +            reims_vgpu_vulkan::pacing::name_this_thread();
 +            let (mut shown, mut written) = (None, Instant::now());
 +            loop {
-+                let watched = watch.exists();
++                let watched = fs::metadata(&watch)
++                    .and_then(|m| m.modified())
++                    .ok()
++                    .and_then(|t| t.elapsed().ok())
++                    .is_some_and(|age| age < WATCH_FRESH);
 +                // Unwatched, `count(false)` only says whether the device is still there.
 +                let Some(n) = count(watched) else { break };
 +                if !watched {
@@ -114,6 +119,10 @@ index 6df4b8cf2a0c3cf2fd04f3df8022f90a4d53b58d..d1f73af5cda307f0337c018009029e61
 +
 +/// How often `compiling` is written again while compiles are in flight.
 +const COMPILING_FRESH: Duration = Duration::from_secs(2);
++
++/// How long a touch of `watch` asks for counting: the app touches it every half second while its
++/// note is shown.
++const WATCH_FRESH: Duration = Duration::from_secs(5);
 +
  /// Asks the writer to prune, after what it has queued.
  pub(crate) fn prune_now() {
