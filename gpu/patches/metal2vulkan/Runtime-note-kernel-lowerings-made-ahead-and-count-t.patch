@@ -54,7 +54,7 @@ index b00803714a86329d3620793e49a5f681a34da25a..f592796ce502a65394ab4cc99018c014
              writes_stalled: AtomicBool::new(false),
              #[cfg(all(test, any(m2v_gpu, m2v_cpu_icd)))]
 diff --git a/crates/metal2vulkan-runtime/src/lib.rs b/crates/metal2vulkan-runtime/src/lib.rs
-index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc9a53aab9 100644
+index 10b00ebb35bffdf15a7dd03686549a03904fed8b..07fa23adea8f4fa7206acf238d03a9ef9da865e2 100644
 --- a/crates/metal2vulkan-runtime/src/lib.rs
 +++ b/crates/metal2vulkan-runtime/src/lib.rs
 @@ -55,6 +55,7 @@ mod own;
@@ -65,7 +65,7 @@ index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc
  mod pixel_format_info;
  mod places;
  mod positions;
-@@ -173,6 +174,7 @@ pub use pass::{
+@@ -175,6 +176,7 @@ pub use pass::{
      MAX_COLOR_ATTACHMENTS,
  };
  pub use pipeline::{ComputePipelineState, DispatchVariant};
@@ -74,7 +74,7 @@ index 6387ecb51d030486e121eab9125f45b3ce6fc4b0..2f52e0625cfbcaed1ed37938b6e287bc
  pub use positions::SamplePosition;
  pub use queue::CommandQueue;
 diff --git a/crates/metal2vulkan-runtime/src/pipeline.rs b/crates/metal2vulkan-runtime/src/pipeline.rs
-index 13239a96132576cfa54564882b834f1997646b78..f05102afa6a4ccc2f94ed21d71a671acb4c39782 100644
+index 2dfbbc8480345ca94ca2c0a7843818be5ca3dc17..66e9fb479526f01b964b9d5c2a35c5d6ea628232 100644
 --- a/crates/metal2vulkan-runtime/src/pipeline.rs
 +++ b/crates/metal2vulkan-runtime/src/pipeline.rs
 @@ -68,6 +68,7 @@ use crate::encoder::{
@@ -85,9 +85,9 @@ index 13239a96132576cfa54564882b834f1997646b78..f05102afa6a4ccc2f94ed21d71a671ac
  use crate::reaper::{Free, Job};
  use crate::ring::CHUNK;
  use crate::sampler::{canonical, constexpr_notes, hold_constexpr, release_constexpr};
-@@ -1263,7 +1264,14 @@ impl crate::Device {
+@@ -1291,7 +1292,14 @@ impl crate::Device {
                      descriptor,
-                     (&Aliases::default(), 0, Chroma::default()),
+                     (&Aliases::default(), 0, Chroma::default(), false),
                  )?);
 -                core.kernels.keep(key.clone(), compiled, &core.counters)
 +                // A content made ahead stays out of the map: it would push out what guests use,
@@ -101,7 +101,7 @@ index 13239a96132576cfa54564882b834f1997646b78..f05102afa6a4ccc2f94ed21d71a671ac
              }
          };
          let numbered = number(core, &compiled.whole.interface, sampler_ids)?;
-@@ -1654,6 +1662,9 @@ fn kept(
+@@ -1684,6 +1692,9 @@ fn kept(
      let kept = loaded(core, key.digest());
      if kept.is_some() {
          core.counters.count(Metric::TranslationsLoaded);
@@ -111,7 +111,7 @@ index 13239a96132576cfa54564882b834f1997646b78..f05102afa6a4ccc2f94ed21d71a671ac
      }
      kept
  }
-@@ -1800,12 +1811,22 @@ pub(crate) fn lower(
+@@ -1830,12 +1841,22 @@ pub(crate) fn lower(
      let translator = &core.translator;
      let key = translator.function_compile_key(function, inputs);
      core.counters.count(Metric::Translations);
@@ -518,10 +518,10 @@ index 0000000000000000000000000000000000000000..205b16ef7615add1d8224d7b93df14a4
 +    }
 +}
 diff --git a/crates/metal2vulkan/tests/api_signatures.tsv b/crates/metal2vulkan/tests/api_signatures.tsv
-index 8dd6f7428c02a921a879e8b5463b91cc02de0f11..d5327bfafe5f81867a974a7ff66799a6e86fc903 100644
+index 6d96f3a4cbe670e0caa6e98816cfa36a5fa4da57..edea0317f9e6179aaafdf4100c2ffc337e3a1e85 100644
 --- a/crates/metal2vulkan/tests/api_signatures.tsv
 +++ b/crates/metal2vulkan/tests/api_signatures.tsv
-@@ -3159,6 +3159,7 @@ fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r:
+@@ -3176,6 +3176,7 @@ fn	metal2vulkan-air::specialize_dynamic	pub fn specialize_dynamic(d: Decoded, r:
  fn	metal2vulkan-air::specialize_linked	pub fn specialize_linked(d: Decoded, r: &SpecRequest, linked: &[LinkedModule], m: &mut Meter) -> Result<Entry, Error>
  fn	metal2vulkan-runtime::floor::enable_set	pub fn enable_set() -> EnableSet
  fn	metal2vulkan-runtime::host_time	pub fn host_time() -> u64

@@ -41,10 +41,10 @@ Signed-off-by: gru <109289031+sillygru@users.noreply.github.com>
  7 files changed, 253 insertions(+), 3 deletions(-)
 
 diff --git a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-index 32306481e02a874e5085f5e0e9d78982c3954d21..81709a3b29921fd8ee926566bb9ade3784be0f25 100644
+index cbd7fd2194fba9e6df5415090c2b2f9f0636e38b..4a2b77b784813d7c47ebc1f297b6898da31a7cbd 100644
 --- a/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
 +++ b/crates/reims-vgpu-vulkan/src/core/platform/resource.rs
-@@ -806,6 +806,12 @@ impl ConstantLane {
+@@ -804,6 +804,12 @@ impl ConstantLane {
  pub trait Library<P: Platform>: Handle {
      /// sel: functionNames
      fn function_names(&self) -> Vec<String>;
@@ -86,7 +86,7 @@ index 49a858d125185a43129f21c3249d8e163799b3db..ebf47cc08e991407d4cbbce683f1fb1d
      fn new_function(
          &self,
 diff --git a/crates/reims-vgpu/src/graphics.rs b/crates/reims-vgpu/src/graphics.rs
-index 56cda1d1360742cad94f1854b7f517c72789569d..7469b520db4f9ea3c3bd8fa807a83e7f8fdb2c37 100644
+index 3a8a6188becc3308251ae2c98eb265f5d887ba0e..c8335d116c581400dbcca67619b96b772dffaa2a 100644
 --- a/crates/reims-vgpu/src/graphics.rs
 +++ b/crates/reims-vgpu/src/graphics.rs
 @@ -57,7 +57,7 @@
@@ -96,9 +96,9 @@ index 56cda1d1360742cad94f1854b7f517c72789569d..7469b520db4f9ea3c3bd8fa807a83e7f
 -use std::collections::HashMap;
 +use std::collections::{HashMap, HashSet};
  use std::marker::PhantomData;
- use std::sync::atomic::{AtomicBool, AtomicU32, AtomicUsize, Ordering};
+ use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering};
  use std::sync::{Arc, OnceLock, Weak};
-@@ -5298,6 +5298,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5791,6 +5791,9 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          if let Some(me) = weak.upgrade() {
              me.precompile_let_go();
          }
@@ -108,7 +108,7 @@ index 56cda1d1360742cad94f1854b7f517c72789569d..7469b520db4f9ea3c3bd8fa807a83e7f
          precompile::progress(
              if stopped { "stopped" } else { "done" },
              done,
-@@ -5313,6 +5316,145 @@ impl<P: ApiPlatform> GraphicsControl<P> {
+@@ -5806,6 +5809,145 @@ impl<P: ApiPlatform> GraphicsControl<P> {
          precompile::prune_now();
      }
  
@@ -255,7 +255,7 @@ index 56cda1d1360742cad94f1854b7f517c72789569d..7469b520db4f9ea3c3bd8fa807a83e7f
      fn precompile_let_go(&self) {
          entry::run(|_| {
 diff --git a/crates/reims-vgpu/src/graphics/decode/library.rs b/crates/reims-vgpu/src/graphics/decode/library.rs
-index c15e12afecc4cb2cf423686f55cb4c260cf71f23..86e5f89e15727b3edd56c572cfaa6355c45d98bb 100644
+index 8337c3de159df539569e52b1df3ce569789e8b57..042674c523a780789ebe8e080165dec75c1d872b 100644
 --- a/crates/reims-vgpu/src/graphics/decode/library.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/library.rs
 @@ -43,6 +43,7 @@ use reims_vgpu_graphics::wire::{
@@ -280,7 +280,7 @@ index c15e12afecc4cb2cf423686f55cb4c260cf71f23..86e5f89e15727b3edd56c572cfaa6355
      pub(crate) fn refused(job: LibraryJob<P>, reason: impl Into<String>) -> Self {
          MadeLibrary {
 diff --git a/crates/reims-vgpu/src/graphics/decode/mod.rs b/crates/reims-vgpu/src/graphics/decode/mod.rs
-index 8dfb6b082954efd2918ae4f3bac1c302230fe6e1..3327b26a4e23a1c4d1e182e4b1359c7e133a64e6 100644
+index 7440d5c484031baa0250aa1a969c1d5a899628a6..9aad1c984eba96395fbbd38999069d325034c58b 100644
 --- a/crates/reims-vgpu/src/graphics/decode/mod.rs
 +++ b/crates/reims-vgpu/src/graphics/decode/mod.rs
 @@ -280,7 +280,7 @@ pub(crate) use library::{
