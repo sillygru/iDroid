@@ -176,6 +176,13 @@ int32_t method(uint32_t, uint32_t, std::span<const uint64_t> in, const std::stri
   if (room >= 3) bytes = {1, 2, 3};
   return 0;
 }
+static uint32_t last_trap_type = 0, last_trap_index = 0;
+int32_t trap(uint32_t type, uint32_t index, const uint64_t*) {
+  last_trap_type = type;
+  last_trap_index = index;
+  if ((type & 0xffff) == 1 && index == 13) return 0;
+  return static_cast<int32_t>(0xE00002C7);
+}
 uint64_t event_port_open() { return 0; }
 int32_t event_method(uint64_t name, uint32_t, std::span<const uint64_t> in, std::span<uint64_t> out) {
   if (in.size() != 3 || out.size() != 2) return -1;
@@ -292,6 +299,8 @@ bool enabled() { return false; }
 }  // namespace wifi
 
 static uint8_t g_fake_cursor_bgra[128 * 128 * 4];
+static uint32_t g_fake_cursor_format = 0x42475241u;  // 'BGRA'
+static uint32_t g_fake_cursor_width = 128;
 static uint8_t g_fake_desktop_bgra[64 * 64 * 4];
 
 namespace iosurface {
@@ -302,14 +311,14 @@ bool hold(uint32_t id, Props* out, void** base) {
   if (!out || !base) return false;
   if (id == 9) {
     *out = Props{};
-    out->width = 128;
+    out->width = g_fake_cursor_width;
     out->height = 128;
     out->bytes_per_row = 128 * 4;
     out->bytes_per_element = 4;
     out->element_width = 1;
     out->element_height = 1;
     out->alloc_size = sizeof g_fake_cursor_bgra;
-    out->pixel_format = 0x42475241u;  // 'BGRA'
+    out->pixel_format = g_fake_cursor_format;
     *base = g_fake_cursor_bgra;
     return true;
   }
@@ -394,6 +403,10 @@ uint64_t io_matching_create(uint32_t, uint32_t) { abort(); }
 bool io_interest_alive(uint64_t) { abort(); }
 bool io_interest_notify(uint64_t, uint32_t, const void*, uint32_t) { abort(); }
 mig::Kobj kobject_of(uint32_t name, uint64_t* data) {
+  if (name >= 0x2000 && name < 0x2100) {
+    if (data) *data = name - 0x2000;
+    return mig::Kobj::kIoConnect;
+  }
   if (name >= 0x3000 && name < 0x3100) {
     if (data) *data = gpu::kEventPortTag | (name - 0x3000);
     return mig::Kobj::kIoConnect;
@@ -888,6 +901,59 @@ static mig::ReplySpec call_method(uint64_t conn, uint32_t selector, const std::v
   return out;
 }
 
+// Exercise the IOHIDResource producer synchronously. As on the phone,
+// airplayd may send reports immediately after Create, before the reader opens.
+static void test_carplay_touch() {
+  constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
+  constexpr int32_t no_device = static_cast<int32_t>(0xe00002c0);
+  std::string match;
+  putCStr(match, "<dict><key>IOProviderClass</key><string>IOHIDResource</string></dict>");
+  auto node = ask_port(2873, mig::Kobj::kIoMain, 0, match);
+  expect("find IOHIDResource", node != ~0ull, 1);
+  if (node == ~0ull) return;
+  auto open = [&] { return ask_port(2862, mig::Kobj::kIoObject, node, std::string(4, 0)); };
+  auto first = open(), second = open();
+  expect("open separate HID producers", first != ~0ull && second != ~0ull && first != second, 1);
+  if (first == ~0ull || second == ~0ull) return;
+
+  // Two absolute contacts on a 1920x1080 display (carplaytouchtest.cpp).
+  constexpr char finger[] = "\x05\x0d\x09\x22\xa1\x02\x09\x38\x75\x08\x95\x01\x81\x02"
+                            "\x15\x00\x25\x01\x09\x33\x75\x01\x95\x01\x81\x02\x95\x07\x81\x03"
+                            "\x05\x01\x26\x80\x07\x09\x30\x75\x10\x95\x01\x81\x02\x26\x38\x04\x09\x31\x81\x02\xc0";
+  std::string descriptor = "\x05\x0d\x09\x04\xa1\x01";
+  for (int i = 0; i < 2; ++i) descriptor.append(finger, sizeof finger - 1);
+  descriptor += '\xc0';
+  auto create = [&](uint64_t conn, const std::string& desc) {
+    std::string props;
+    put32(props, 0xd3);
+    encode(Val::dictOf({{"Transport", Val("AirPlay")}, {"isCarPlayDevice", Val(true)},
+                        {"displayUUID", Val("12345678-9abc-4000-8000-0123456789ab")},
+                        {"ReportDescriptor", Val::data(desc)}}), true, props);
+    return call_method(conn, 0, {0}, props.data(), props.size(), 0).ret;
+  };
+  auto report = [](uint64_t conn) {
+    constexpr uint8_t down[] = {0, 1, 0xc0, 3, 0x1c, 2, 1, 0, 0, 0, 0, 0};
+    return call_method(conn, 2, {1234}, down, sizeof down, 0).ret;
+  };
+  strcpy(g_exe_path, "/private/tmp/airplayd");
+  expect("reject unrelated HID producer", create(first, descriptor), unsupported);
+  strcpy(g_exe_path, "/usr/libexec/airplayd");
+  expect("reject incomplete touchscreen", create(first, descriptor.substr(0, descriptor.size() - 1)), unsupported);
+  expect("rejected create cannot send", report(first), no_device);
+  expect("create display touchscreen", create(first, descriptor), 0);
+  expect("report before RegisterService", report(first), 0);
+  expect("terminate touchscreen", call_method(first, 1, {}, nullptr, 0, 0).ret, 0);
+  expect("terminated touchscreen cannot send", report(first), no_device);
+  expect("recreate touchscreen", create(first, descriptor), 0);
+  expect("replace touchscreen on a new connection", create(second, descriptor), 0);
+  expect("replaced touchscreen cannot send", report(first), no_device);
+  expect("close old producer", hid_request(2816, mig::Kobj::kIoConnect, first).ret, 0);
+  expect("replacement survives old close", report(second), 0);
+  expect("close display producer", hid_request(2816, mig::Kobj::kIoConnect, second).ret, 0);
+  expect("closed producer cannot send", report(second), no_device);
+  g_exe_path[0] = 0;
+}
+
 static void test_scaler_host_fallbacks() {
   constexpr int32_t unsupported = static_cast<int32_t>(0xe00002c7);
   constexpr uint32_t event = 0x3001;
@@ -1034,6 +1100,24 @@ static void test_gpu_methods() {
   put64(want, 42);
   put64(want, 0);
   check("GPU event scalars", call_method(gpu::kEventPortTag | 7, 11, {1, 2, 42}, nullptr, 0, 0, 2), want);
+
+  std::string dev_type;
+  put32(dev_type, 0x00010001u);  // IOGPU device client with options in upper bits
+  const auto dev_conn = ask_port(2862, mig::Kobj::kIoObject, node, dev_type);
+  expect("open IOGPU device client", dev_conn != ~0ull, 1);
+  if (dev_conn != ~0ull) {
+    constexpr uint64_t unsupported = 0xE00002C7ull;
+    const uint64_t ok_args[8] = {0x2000u + dev_conn, 13, 0};
+    expect("IOGPU background role trap succeeds", iokit::user_client_trap(ok_args) == 0 ? 1 : 0, 1);
+    expect("IOGPU trap forwarded connect type and index",
+           gpu::last_trap_type == 0x00010001u && gpu::last_trap_index == 13 ? 1 : 0, 1);
+    const uint64_t bad_idx[8] = {0x2000u + dev_conn, 99, 0};
+    expect("IOGPU unknown trap index unsupported",
+           iokit::user_client_trap(bad_idx) == unsupported ? 1 : 0, 1);
+    const uint64_t bundle_trap[8] = {0x2000u + conn, 13, 0};
+    expect("RGFX bundle client rejects IOGPU trap",
+           iokit::user_client_trap(bundle_trap) == unsupported ? 1 : 0, 1);
+  }
 }
 
 template <typename Fn>
@@ -1115,6 +1199,56 @@ static void package_daemon_client(int fd) {
   }
   close(fd);
   ++g_package_ended;
+}
+
+static void test_package_exchange_eof() {
+  using namespace iokit_package;
+  std::vector<uint64_t> oscal;
+  std::vector<uint8_t> obytes;
+
+  // Clean EOF before the answer header must report kNotAttached even with stale errno == EAGAIN.
+  int sv[2];
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    shutdown(sv[1], SHUT_WR);
+    bool broken = false;
+    errno = EAGAIN;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken);
+    expect("package EOF on header ignores stale EAGAIN", ret == kNotAttached && broken ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  } else {
+    expect("package EOF header socketpair", -1, 0);
+  }
+
+  // Clean EOF after the answer header (truncated payload) must also report kNotAttached.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    const Answer hdr = {kMagic, 0, 0, 8};
+    const bool sent = send_all(sv[1], &hdr, sizeof hdr);
+    shutdown(sv[1], SHUT_WR);
+    bool broken = false;
+    errno = EAGAIN;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 8, &oscal, &obytes, &broken);
+    expect("package EOF on payload ignores stale EAGAIN",
+           sent && ret == kNotAttached && broken ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  } else {
+    expect("package EOF payload socketpair", -1, 0);
+  }
+
+  // A real SO_RCVTIMEO timeout must still report kTimeout.
+  if (socketpair(AF_UNIX, SOCK_STREAM | SOCK_CLOEXEC, 0, sv) == 0) {
+    const timeval short_timeout = {0, 10000};
+    setsockopt(sv[0], SOL_SOCKET, SO_RCVTIMEO, &short_timeout, sizeof short_timeout);
+    bool broken = false;
+    errno = 0;
+    const int32_t ret = exchange(sv[0], kMethod, 1, 1, {}, "", 0, 0, &oscal, &obytes, &broken);
+    expect("package receive timeout reports kTimeout", ret == kTimeout && broken ? 1 : 0, 1);
+    close(sv[0]);
+    close(sv[1]);
+  } else {
+    expect("package timeout socketpair", -1, 0);
+  }
 }
 
 static void test_package_service(const char* root) {
@@ -2098,6 +2232,7 @@ int main() {
   expect("get_property_bytes short buffer", ask(2812, 1, text), kIOReturnIPCError);
 
   test_touch_startup();
+  test_carplay_touch();
   test_keystore();
   test_aks_ref_key_dispatch();
 
@@ -2231,8 +2366,24 @@ int main() {
   const int32_t c_dst2[4] = {120, 210, 128, 128};
   expect("SwapEnd cursor move with retained desktop ID", sendSwap(move_ids, c_dst2, 2), 0);
   expect("cursor move did not re-present desktop", g_changed_calls, 1);
-  expect("cursor_image hashed skip", g_cursor_rec.img_calls, 1);
+  expect("cursor move skipped unchanged image", g_cursor_rec.img_calls, 1);
   expect("cursor_pos updated x", g_cursor_rec.x, 120);
+
+  g_fake_cursor_bgra[sizeof g_fake_cursor_bgra - 1] ^= 1;
+  expect("cursor redrawn in place", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("last pixel changed", g_cursor_rec.img_calls, 2);
+  g_fake_cursor_format = 0x52474241u;
+  expect("same bytes as RGBA", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("cursor format changed", g_cursor_rec.img_calls, 3);
+  expect("RGBA first channel", g_cursor_rec.img_px0[0], 0x11);
+  g_fake_cursor_width = 126;
+  expect("cursor with padded rows", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("cursor size changed", g_cursor_rec.img_calls, 4);
+  g_fake_cursor_bgra[127 * 4] ^= 1;
+  expect("cursor padding changed", sendSwap(move_ids, c_dst2, 2), 0);
+  expect("padding ignored", g_cursor_rec.img_calls, 4);
+  g_fake_cursor_width = 128;
+  g_fake_cursor_format = 0x42475241u;
 
   const uint32_t both_ids[5] = {4, 7, 9, 0, 0};
   expect("SwapEnd desktop and cursor", sendSwap(both_ids, c_dst1, 3), 0);
@@ -3291,6 +3442,7 @@ auto test_compass_motion = []() {
   test_compass_motion();
 
   test_scaler_host_fallbacks();
+  test_package_exchange_eof();
   test_package_service(root);
 
   {
