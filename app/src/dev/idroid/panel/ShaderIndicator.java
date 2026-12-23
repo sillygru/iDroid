@@ -7,6 +7,7 @@ import android.content.SharedPreferences;
 import android.graphics.Typeface;
 import android.graphics.drawable.GradientDrawable;
 import android.os.Build;
+import android.text.TextUtils;
 import android.util.TypedValue;
 import android.view.Gravity;
 import android.view.MotionEvent;
@@ -152,7 +153,8 @@ final class ShaderIndicator extends TextView {
             setVisibility(View.GONE);
             return;
         }
-        setText(text);
+        // Most polls find the same text, and setting it again would lay the note out again.
+        if (!TextUtils.equals(text, getText())) setText(text);
         setVisibility(View.VISIBLE);
         place();
     }
