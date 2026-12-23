@@ -153,20 +153,6 @@ bool can_inspect(int32_t target, int32_t caller) {
   return proc::cred_of_pid(target, &tc) && tc.euid == proc::cred().euid;
 }
 
-// XNU's cansignal(): init may not be signalled even by root; root may signal anything
-// else; a non-root sender's real or effective UID must match the target's real or saved
-// UID. (SIGCONT's same-session exception does not apply to proc_terminate.)
-bool can_signal(int32_t target, int32_t caller) {
-  if (target == caller) return true;
-  if (target == 1) return false;
-  const proc::Cred cc = proc::cred();
-  if (cc.euid == 0) return true;
-  proc::Cred tc{};
-  return proc::cred_of_pid(target, &tc) &&
-         (cc.ruid == tc.ruid || cc.ruid == tc.svuid ||
-          cc.euid == tc.ruid || cc.euid == tc.svuid);
-}
-
 // host_path, where given, is the file's: one of the sealed System volume reports whole-second
 // times, as stat does (darwin.h sealed_volume_times).
 void fill_vinfo_stat(uint8_t* dst, struct stat st, const char* host_path = nullptr) {
@@ -243,6 +229,19 @@ bool is_hidden_fd(int32_t target, int32_t caller, int fd, int self_dir_fd = -1) 
   return fd >= fileport::kPrivate;
 }
 
+// Parse a decimal /proc/<pid>/fd entry strictly, rejecting non-digits or overflow.
+bool parse_fd_name(const char* name, int* out) {
+  if (!name || !name[0]) return false;
+  uint64_t val = 0;
+  for (const char* p = name; *p; ++p) {
+    if (*p < '0' || *p > '9') return false;
+    val = val * 10 + static_cast<uint64_t>(*p - '0');
+    if (val > static_cast<uint64_t>(INT32_MAX)) return false;
+  }
+  *out = static_cast<int>(val);
+  return true;
+}
+
 // proc_pidinfo clients size their PROC_PIDLISTFDS buffer from pbi_nfiles.
 // Count only slots visible through that same query.
 uint32_t visible_fd_count(int32_t target, int32_t caller) {
@@ -256,8 +255,9 @@ uint32_t visible_fd_count(int32_t target, int32_t caller) {
   uint32_t count = 0;
   int skip = target == caller ? dirfd(dir) : -1;
   while (dirent* ent = readdir(dir)) {
-    if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-    if (!is_hidden_fd(target, caller, atoi(ent->d_name), skip)) ++count;
+    int fd = -1;
+    if (!parse_fd_name(ent->d_name, &fd)) continue;
+    if (!is_hidden_fd(target, caller, fd, skip)) ++count;
   }
   closedir(dir);
   return count;
@@ -378,8 +378,8 @@ Sys proc_info(Ctx&, const uint64_t* a) {
           std::vector<FdEnt> fds;
           const int self_dir_fd = (pid == caller) ? dirfd(dir) : -1;
           while (dirent* ent = readdir(dir)) {
-            if (ent->d_name[0] < '0' || ent->d_name[0] > '9') continue;
-            int fd = atoi(ent->d_name);
+            int fd = -1;
+            if (!parse_fd_name(ent->d_name, &fd)) continue;
             if (is_hidden_fd(pid, caller, fd, self_dir_fd)) continue;
             char fpath[96];
             path::format_proc_pid_fd(fpath, sizeof fpath, hp, fd);
@@ -725,19 +725,20 @@ Sys proc_info(Ctx&, const uint64_t* a) {
     }
     case 7: {  // PROC_INFO_CALL_TERMINATE: libproc's proc_terminate
       // XNU chooses SIGKILL for a tracked, clean process and SIGTERM otherwise, sends the
-      // signal, and returns it as proc_info's result. iDroid does not track memorystatus
-      // dirty state, so take the clean-process path launchd expects for the prelogin jobs.
+      // signal, and returns it as proc_info's result. Here it is SIGKILL for every process,
+      // as launchd expects for the prelogin jobs (proc::terminate_process).
       if (pid <= 0) return Sys::fail(d::EINVAL_);
       if (pid == caller) return Sys::fail(d::EPERM_);
       // XNU finds the process before checking whether the caller may signal it.
       if (proc::host_pid_of(pid) <= 0) return Sys::fail(d::ESRCH_);
-      if (!can_signal(pid, caller)) return Sys::fail(d::EPERM_);
+      if (!proc::may_signal(pid, 9 /* SIGKILL */)) return Sys::fail(d::EPERM_);
       int error = proc::terminate_process(pid);
       if (error) return Sys::fail(error);
       return Sys::ok(SIGKILL);
     }
+    case 8:   // PROC_INFO_CALL_DIRTYCONTROL
+      return proc::dirty_control(pid, flavor, static_cast<uint32_t>(a[3]));
     case 5:   // SETCONTROL
-    case 8:   // DIRTYCONTROL
     case 0xe: // UDATA_INFO
       return Sys::ok();
     case 0xf:  // PROC_INFO_CALL_SET_DYLD_IMAGES (XNU bsd/kern/proc_info.c)

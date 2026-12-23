@@ -266,7 +266,7 @@ struct Ipc {
   uint32_t port_free_head;      // FIFO ring head of recycled port ids
   uint32_t port_free_tail;      // FIFO ring tail of recycled port ids
   uint32_t task_hi;             // one past highest task slot ever allocated
-  uint32_t host_port, host_priv_port, clock_port;
+  uint32_t host_port, host_priv_port, clock_port, io_main_port;
   uint32_t host_special[64];  // host special ports set by launchd (port ids, a send right each)
   ExcAction host_exc[kExcSlots];  // host exception handlers (indexed by exception type bit)
   uint32_t io_object[kMaxIoObjects];  // head of each node's live registry ports under the IPC lock
@@ -919,9 +919,9 @@ bool handle_object(mig::Kobj k) {
     case mig::Kobj::kThread:
     case mig::Kobj::kClock:
     case mig::Kobj::kSemaphore:
+    case mig::Kobj::kIoMain:
     case mig::Kobj::kCount:
       return false;
-    case mig::Kobj::kIoMain:
     case mig::Kobj::kMemEntry:
     case mig::Kobj::kIoObject:
     case mig::Kobj::kIoIterator:
@@ -1421,10 +1421,6 @@ uint32_t trailer_size(uint64_t options) {
 
 uint32_t desc_size(uint8_t type) { return type == 0 ? 12 : 16; }
 
-// XNU osfmk/ipc/ipc_policy.h, IPC_KMSG_MAX_BODY_SPACE, with the
-// 68-byte maximum Mach trailer on arm64 (osfmk/mach/message.h).
-constexpr uint32_t kMaxSendSize = 48u * 1024 * 1024 - 68;
-
 // The most ports one message may carry, in port, guarded-port and out-of-line port descriptors together.
 constexpr uint64_t kMaxMsgPorts = 16383;
 
@@ -1575,8 +1571,24 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         d.copy = raw[9];
         d.size = sz;
         if (sz) {
-          d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
-          memcpy(d.data, reinterpret_cast<void*>(addr), sz);
+          if (sender == Sender::kTask) {
+            if (!vm::range_in_guest(addr, sz)) {
+              m->ndesc = i;
+              destroy_msg(m);
+              return 0x1000000c;  // MACH_SEND_INVALID_MEMORY
+            }
+            d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
+            if (!trap::copy_in(d.data, addr, sz)) {
+              shm::free(d.data);
+              d.data = nullptr;
+              m->ndesc = i;
+              destroy_msg(m);
+              return 0x1000000c;  // MACH_SEND_INVALID_MEMORY
+            }
+          } else {
+            d.data = static_cast<uint8_t*>(shm::alloc_raw(sz));
+            memcpy(d.data, reinterpret_cast<void*>(addr), sz);
+          }
           if (d.dealloc) {
             if (deallocs) deallocs->add(addr, sz);
             else vm::deallocate(addr, sz);
@@ -1589,9 +1601,25 @@ uint64_t copyin_msg(const uint8_t* buf, uint32_t size, uint32_t bits, uint32_t l
         memcpy(&cnt, raw + 12, 4);
         d.dealloc = raw[8];
         d.count = cnt;
+        std::vector<uint32_t> staged_names;
+        const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
+        if (sender == Sender::kTask && cnt) {
+          const uint64_t bytes = uint64_t{cnt} * 4;
+          if (!vm::range_in_guest(addr, bytes)) {
+            m->ndesc = i;
+            destroy_msg(m);
+            return 0x1000000c;  // MACH_SEND_INVALID_MEMORY
+          }
+          staged_names.resize(cnt);
+          if (!trap::copy_in(staged_names.data(), addr, bytes)) {
+            m->ndesc = i;
+            destroy_msg(m);
+            return 0x1000000c;  // MACH_SEND_INVALID_MEMORY
+          }
+          nm = staged_names.data();
+        }
         d.ports = shm::make<uint32_t>(cnt ? cnt : 1);
         d.rights = shm::make<uint8_t>(cnt ? cnt : 1);
-        const uint32_t* nm = reinterpret_cast<const uint32_t*>(addr);
         for (uint32_t k = 0; k < cnt; ++k) {
           if (!copyin(nm[k], raw[10], &d.ports[k], &d.rights[k])) {
             // The names before this one were taken: they go with the message.
@@ -2064,7 +2092,8 @@ uint64_t receive(uint32_t name, uint64_t options, uint8_t* buf, uint32_t cap, in
         return MACH_RCV_TIMED_OUT;
       }
     }
-    shm::wait(&waitp_ptr->seq, seq, left);
+    if (!shm::spin_for_change(shm::SpinSite::kMachRcv, slept_on, &waitp_ptr->seq, seq, &left))
+      shm::wait(&waitp_ptr->seq, seq, left);
     waitp_ptr->waiters.fetch_sub(1, std::memory_order_relaxed);
   }
 }
@@ -2296,7 +2325,7 @@ void init(int32_t pid) {
   g->port_free_tail = 0;
   struct { uint32_t* slot; mig::Kobj kind; } globals[] = {
       {&g->host_port, mig::Kobj::kHost}, {&g->host_priv_port, mig::Kobj::kHostPriv},
-      {&g->clock_port, mig::Kobj::kClock}};
+      {&g->clock_port, mig::Kobj::kClock}, {&g->io_main_port, mig::Kobj::kIoMain}};
   for (auto& x : globals) {
     *x.slot = alloc_port(Kind::kKobj);
     g->ports[*x.slot].kobj = x.kind;
@@ -2784,6 +2813,15 @@ bool audit_session_has_port(int32_t asid) {
       return true;
   }
   return false;
+}
+
+// IOKit's main port is one port, as on XNU, like the host port: a task that asks again gets
+// the name it has, with one more reference. With a new port for each IOMainPort() call, a
+// daemon asking in a loop (storagekitd) used up the port table, which is the whole system's.
+uint32_t io_main_port() {
+  IpcHold h;
+  g->ports[g->io_main_port].srights++;
+  return insert(g->io_main_port, R_SEND);
 }
 
 uint32_t kobject_port(mig::Kobj kind, uint64_t data) {
@@ -3321,8 +3359,14 @@ uint32_t port_construct(uint64_t options_ptr, uint64_t context, int* kr_out) {
   uint32_t flags = 0;
   uint32_t qlimit = kDefaultQlimit;
   if (options_ptr) {
-    memcpy(&flags, reinterpret_cast<void*>(options_ptr), 4);
-    if (flags & 0x02 /*MPO_QLIMIT*/) memcpy(&qlimit, reinterpret_cast<void*>(options_ptr + 4), 4);
+    if (!trap::copy_in(&flags, options_ptr, 4)) {
+      if (kr_out) *kr_out = 1;  // KERN_INVALID_ADDRESS
+      return 0;
+    }
+    if ((flags & 0x02 /*MPO_QLIMIT*/) && !trap::copy_in(&qlimit, options_ptr + 4, 4)) {
+      if (kr_out) *kr_out = 1;  // KERN_INVALID_ADDRESS
+      return 0;
+    }
   }
   if ((flags & 0x02) && qlimit > kMaxQlimit) {
     if (kr_out) *kr_out = 18;  // KERN_INVALID_VALUE
@@ -3889,27 +3933,29 @@ int port_request_notification_task(uint32_t task, uint32_t name, int32_t msgid, 
 }
 
 int port_get_attributes(uint32_t name, int32_t flavor, uint64_t info, uint64_t count_ptr) {
-  IpcHold h;
-  Entry* e = entry(name);
-  if (!e) return 15;
-  uint32_t cnt;
-  memcpy(&cnt, reinterpret_cast<void*>(count_ptr), 4);
+  uint32_t cnt = 0;
+  if (!trap::copy_in(&cnt, count_ptr, 4)) return 1;  // KERN_INVALID_ADDRESS
   int32_t out[10] = {};
   uint32_t n = 1;
-  Port& p = g->ports[e->port == kDead ? 0 : e->port];
-  const int32_t ql = static_cast<int32_t>(e->port == kDead ? kDefaultQlimit : p.qlimit);
-  switch (flavor) {
-    case 1: out[0] = ql; break;
-    case 2:
-      out[0] = p.nsets > 0;  // mps_pset: whether a set contains it, not how many
-      out[1] = static_cast<int32_t>(p.seqno);
-      out[2] = static_cast<int32_t>(p.mscount); out[3] = ql; out[4] = static_cast<int32_t>(p.count);
-      out[6] = p.srights > 0; out[8] = static_cast<bool>(p.ns_notify); n = 10; break;
-    default: break;
+  {
+    IpcHold h;
+    Entry* e = entry(name);
+    if (!e) return 15;
+    Port& p = g->ports[e->port == kDead ? 0 : e->port];
+    const int32_t ql = static_cast<int32_t>(e->port == kDead ? kDefaultQlimit : p.qlimit);
+    switch (flavor) {
+      case 1: out[0] = ql; break;
+      case 2:
+        out[0] = p.nsets > 0;  // mps_pset: whether a set contains it, not how many
+        out[1] = static_cast<int32_t>(p.seqno);
+        out[2] = static_cast<int32_t>(p.mscount); out[3] = ql; out[4] = static_cast<int32_t>(p.count);
+        out[6] = p.srights > 0; out[8] = static_cast<bool>(p.ns_notify); n = 10; break;
+      default: break;
+    }
   }
   if (n > cnt) n = cnt;
-  memcpy(reinterpret_cast<void*>(info), out, n * 4);
-  memcpy(reinterpret_cast<void*>(count_ptr), &n, 4);
+  if (n && !trap::copy_out(info, out, uint64_t{n} * 4)) return 1;  // KERN_INVALID_ADDRESS
+  if (!trap::copy_out(count_ptr, &n, 4)) return 1;                 // KERN_INVALID_ADDRESS
   return 0;
 }
 

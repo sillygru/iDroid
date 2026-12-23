@@ -91,7 +91,15 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			return err
 		}
 	}
-	if !isWatch(root) {
+	if isTV(root) {
+		if _, err := os.Stat(filepath.Join(root, "System/Library/CoreServices/BreadBoard.app")); os.IsNotExist(err) {
+			// A new TV button goes Home. Preserve any subsequent choice in Settings.
+			if err := writePlistIfMissing(filepath.Join(v, "mobile/Library/Preferences/com.apple.PineBoardServices.plist"),
+				map[string]any{"WatchListButtonEnabled": false}); err != nil {
+				return err
+			}
+		}
+	} else if !isWatch(root) {
 		seedScreenRecording(root)
 	}
 	// No lock screen: the phone is a window on an Android device, which has its own. With
@@ -108,10 +116,10 @@ func prepareData(root, ikernel string, lockscreen bool, islandFill string) error
 			if err != nil {
 				fmt.Fprintf(os.Stderr, "fwprep: cannot stat SpringBoard managed preferences: %v\n", err)
 			}
-		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, false); err != nil {
+		} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(false)); err != nil {
 			fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 		}
-	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, islandFill == "yes" && !isWatch(root)); err != nil {
+	} else if err := syncSpringBoardManagedPrefs(root, true, lockscreen, boolPtr(islandFill == "yes" && !isWatch(root))); err != nil {
 		fmt.Fprintf(os.Stderr, "fwprep: cannot update SpringBoard managed preferences: %v\n", err)
 	}
 	if err := seedManagedGlobalPrefs(root, isWatch(root)); err != nil {
@@ -681,7 +689,7 @@ func readGuestMetaXattrs(fd int) map[string][]byte {
 
 // syncSpringBoardIslandFill updates SBAlwaysRenderSystemApertureFillOnGPU for `fwprep job`.
 func syncSpringBoardIslandFill(root string, fill bool) error {
-	return syncSpringBoardManagedPrefs(root, false, false, fill)
+	return syncSpringBoardManagedPrefs(root, false, false, &fill)
 }
 
 // syncSpringBoardManagedPrefs updates SpringBoard's managed preferences in place,
@@ -691,7 +699,11 @@ func syncSpringBoardIslandFill(root string, fill bool) error {
 // (fwprep job), missing, empty, or 1-key files left by an earlier build that overwrote
 // this plist recover SBDontLockEver so existing app roots do not stay on the Lock Screen.
 // Corrupt, symlinked, or non-dictionary files are left untouched and reported.
-func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen, fill bool) error {
+func boolPtr(b bool) *bool { return &b }
+
+// A nil fill leaves the Dynamic Island key as it is, so changing only the
+// lock-screen preference does not clear it.
+func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen bool, fill *bool) error {
 	path := filepath.Join(root, springBoardManagedRelPath)
 	info, err := os.Lstat(path)
 	if err != nil {
@@ -702,7 +714,7 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen, fill bo
 		if !setLockscreen || !lockscreen {
 			doc["SBDontLockEver"] = true
 		}
-		if fill {
+		if fill != nil && *fill {
 			doc[islandFillKey] = true
 		}
 		if len(doc) == 0 {
@@ -765,12 +777,12 @@ func syncSpringBoardManagedPrefs(root string, setLockscreen, lockscreen, fill bo
 		doc["SBDontLockEver"] = true
 		changed = true
 	}
-	if fill {
+	if fill != nil && *fill {
 		if v, ok := doc[islandFillKey].(bool); !ok || !v {
 			doc[islandFillKey] = true
 			changed = true
 		}
-	} else if hasFill {
+	} else if fill != nil && hasFill {
 		delete(doc, islandFillKey)
 		changed = true
 	}
